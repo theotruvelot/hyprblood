@@ -1,0 +1,60 @@
+/// The `hyprblood` program.
+namespace hyprblood
+
+const USAGE: str = """
+hyprblood: a tiling window manager for macOS, after Hyprland
+
+  hyprblood                     run it
+  hyprblood dispatch NAME ARG   tell the one that runs to do something, such as `workspace 2`
+  hyprblood check               read the settings and list the binds
+  hyprblood rescue              bring lost windows and Caps Lock back after a crash
+"""
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let verb = if args.len() == 0 { "run" } else { args[0].clone() }
+    provide { hyprblood.mac.Mac } {
+        match verb {
+            "run" => hyprblood.app.run(),
+            "check" => check(),
+            "rescue" => hyprblood.app.rescue(),
+            "dispatch" => dispatch(args),
+            // Started by `run`, not by people.
+            "guard" => hyprblood.app.guard((std.num.parse_u64(if args.len() > 1 { args[1].clone() } else { "" }) ?? 0).to_u32()),
+            _ => {
+                std.sys.Stdio.eprintln(USAGE)
+                2
+            },
+        }
+    }
+}
+
+priv fn dispatch(args: [str]) -> u8 needs { hyprblood.mac.Mac, std.sys.Stdio } {
+    let words: Vec<str> = []
+    for i in 1..args.len() { words.push(args[i].clone()) }
+    if words.len() == 0 {
+        std.sys.Stdio.eprintln("usage: hyprblood dispatch NAME ARG")
+        return 2
+    }
+    // Checked here too, so a mistake shows up where it was typed.
+    let rest: Vec<str> = []
+    for i in 1..words.len() { rest.push(words[i].clone()) }
+    try { let _ = hyprblood.config.action(words[0], std.text.join(rest, " "))? } catch {
+        hyprblood.config.Bad { why } => {
+            std.sys.Stdio.eprintln(why)
+            return 1
+        },
+    }
+    hyprblood.mac.Mac.post_command(std.text.join(words, " "))
+    0
+}
+
+priv fn check() -> u8 needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let c = hyprblood.app.load_config()
+    std.sys.Stdio.eprintln(hyprblood.app.settings_path())
+    for b in c.binds {
+        std.sys.Stdio.eprintln("  ${hyprblood.config.mods_text(b.mods)}${b.key} (key ${hyprblood.mac.Mac.key_code(b.key)}): ${b.text}")
+    }
+    for e in c.errors { std.sys.Stdio.eprintln("error: $e") }
+    if c.errors.len() == 0 { 0 } else { 1 }
+}

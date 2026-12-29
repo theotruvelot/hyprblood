@@ -1,0 +1,77 @@
+/// Rectangles in screen points, with the origin at the top left of the main display.
+namespace hyprblood.geom
+
+@derive(Copy, Eq, Show)
+pub struct Rect { x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+@derive(Copy, Eq, Show)
+pub enum Dir { Left, Right, Up, Down }
+
+@derive(Copy, Eq, Show)
+pub struct Placed { win: u32, rect: Rect }
+
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+pub fn Rect.mid_x(r: Rect) -> f64 { r.x + r.w / 2.0 }
+pub fn Rect.mid_y(r: Rect) -> f64 { r.y + r.h / 2.0 }
+
+pub fn Rect.inset(r: Rect, by: f64) -> Rect {
+    Rect { x: r.x + by, y: r.y + by, w: r.w - by * 2.0, h: r.h - by * 2.0 }
+}
+
+pub fn Rect.contains(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+}
+
+pub fn Rect.meets(a: Rect, b: Rect) -> bool {
+    a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
+}
+
+/// Whether two rectangles are the same to within `by` points.
+pub fn Rect.near(a: Rect, b: Rect, by: f64) -> bool {
+    gap(a.x, b.x) <= by && gap(a.y, b.y) <= by && gap(a.w, b.w) <= by && gap(a.h, b.h) <= by
+}
+
+pub fn gap(a: f64, b: f64) -> f64 { if a > b { a - b } else { b - a } }
+
+/// The size of the overlap of two spans, or a negative distance when they are apart.
+priv fn overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> f64 {
+    let lo = if a0 > b0 { a0 } else { b0 }
+    let hi = if a1 < b1 { a1 } else { b1 }
+    hi - lo
+}
+
+/// The closest rectangle to `from` in direction `dir` among those that share an edge span with it.
+/// Ties go to the one whose middle is closest.
+pub fn nearest(from: Rect, dir: Dir, others: [Placed]) -> Option<u32> {
+    let best: Option<u32> = .None
+    let best_away: f64 = 0.0
+    let best_off: f64 = 0.0
+    for o in others {
+        let r = o.rect
+        let away = match dir {
+            .Left => from.mid_x() - r.mid_x(),
+            .Right => r.mid_x() - from.mid_x(),
+            .Up => from.mid_y() - r.mid_y(),
+            .Down => r.mid_y() - from.mid_y(),
+        }
+        let dist = match dir {
+            .Left => from.x - r.right(),
+            .Right => r.x - from.right(),
+            .Up => from.y - r.bottom(),
+            .Down => r.y - from.bottom(),
+        }
+        let sideways = dir is .Left | .Right
+        let shared = if sideways { overlap(from.y, from.bottom(), r.y, r.bottom()) } else { overlap(from.x, from.right(), r.x, r.right()) }
+        let off = if sideways { gap(from.mid_y(), r.mid_y()) } else { gap(from.mid_x(), r.mid_x()) }
+        if away > 0.5 && shared > 0.0 {
+            let closer = dist < best_away - 1.0 || (gap(dist, best_away) <= 1.0 && off < best_off)
+            if best.is_none() || closer {
+                best = .Some(o.win)
+                best_away = dist
+                best_off = off
+            }
+        }
+    }
+    best
+}

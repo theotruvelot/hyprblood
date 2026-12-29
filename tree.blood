@@ -1,0 +1,362 @@
+/// The dwindle layout: a binary tree whose leaves are windows. Each new window halves the focused one.
+namespace hyprblood.tree
+
+/// "No node" and "no window".
+pub const NIL: u64 = 18446744073709551615
+pub const NO_WIN: u32 = 0
+
+/// How a split places its two halves. `Auto` follows the longer side of the space it has.
+@derive(Copy, Eq, Show)
+pub enum Split { Auto, Across, Stacked }
+
+@derive(Copy)
+pub struct Node {
+    parent: u64 = NIL
+    a: u64 = NIL
+    b: u64 = NIL
+    win: u32 = NO_WIN
+    live: bool = true
+    split: Split = Split.Auto
+    ratio: f64 = 0.5
+    /// Filled in by `layout`.
+    rect: hyprblood.geom.Rect = hyprblood.geom.Rect {}
+    stacked: bool = false
+    /// The least width and height this part accepts.
+    need: hyprblood.geom.Rect = hyprblood.geom.Rect {}
+    /// `need` when all below that may pile up does.
+    floor: hyprblood.geom.Rect = hyprblood.geom.Rect {}
+    /// The halves don't fit side by side, so each has the whole space and one shows.
+    piled: bool = false
+    /// Which half of a pile shows: the one used last.
+    second: bool = false
+}
+
+pub struct Tree { nodes: Vec<Node>, root: u64 }
+
+pub fn Tree.new() -> Tree { Tree { nodes: [], root: NIL } }
+
+pub fn Tree.is_empty(t: Tree) -> bool { t.root == NIL }
+
+priv fn Tree.put(mut t: Tree, n: Node) -> u64 {
+    for i in 0..t.nodes.len() {
+        if !t.nodes[i].live {
+            t.nodes[i] = n
+            return i
+        }
+    }
+    t.nodes.push(n)
+    t.nodes.len() - 1
+}
+
+pub fn Tree.leaf(t: Tree, win: u32) -> Option<u64> {
+    if win == NO_WIN { return .None }
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].live && t.nodes[i].win == win { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Tree.has(t: Tree, win: u32) -> bool { t.leaf(win).is_some() }
+
+/// Adds `win` as the second half of `near`, or of the last window when `near` isn't here.
+pub fn Tree.insert(mut t: Tree, win: u32, near: u32) {
+    if win == NO_WIN || t.has(win) { return }
+    if t.root == NIL {
+        t.root = t.put(Node { win })
+        return
+    }
+    let order = t.windows()
+    let at = t.leaf(near) ?? (t.leaf(order[order.len() - 1]) ?? t.root)
+    let old = t.nodes[at]
+    // The leaf's slot becomes the split, so its parent needs no change.
+    let a = t.put(Node { win: old.win, parent: at })
+    let b = t.put(Node { win, parent: at })
+    t.nodes[at] = Node { parent: old.parent, a, b, rect: old.rect }
+}
+
+/// The room a new window asks for. All sizes are a width and a height.
+@derive(Copy)
+pub struct Ask {
+    gap: f64
+    /// What no tile should be smaller than.
+    least: hyprblood.geom.Rect
+    /// What the new window itself is known to refuse to go below.
+    own: hyprblood.geom.Rect
+}
+
+/// Whether the tile of leaf `n` can be split between its window and the new one.
+priv fn splits(n: Node, ask: Ask) -> bool {
+    let r = n.rect
+    let w = std.num.max(n.need.w, ask.least.w) + std.num.max(ask.own.w, ask.least.w) + ask.gap
+    let h = std.num.max(n.need.h, ask.least.h) + std.num.max(ask.own.h, ask.least.h) + ask.gap
+    if r.h > r.w { h <= r.h && ask.own.w <= r.w } else { w <= r.w && ask.own.h <= r.h }
+}
+
+/// Which window a new one should share its tile with: `near` when both fit there, else the first
+/// where they do, else the largest. Needs an earlier `layout`.
+pub fn Tree.spot(t: Tree, near: u32, ask: Ask) -> u32 {
+    if t.leaf(near) is .Some(i) { if splits(t.nodes[i], ask) { return near } }
+    let best: u32 = NO_WIN
+    let size: f64 = 0.0
+    let fits = false
+    for p in t.placed() {
+        let .Some(i) = t.leaf(p.win) else { continue }
+        let ok = splits(t.nodes[i], ask)
+        if fits && !ok { continue }
+        if ok && !fits {
+            fits = true
+            size = 0.0
+        }
+        if p.rect.w * p.rect.h > size {
+            size = p.rect.w * p.rect.h
+            best = p.win
+        }
+    }
+    best
+}
+
+/// Whether one more window fits. Needs an earlier `layout`.
+pub fn Tree.has_room(t: Tree, ask: Ask) -> bool {
+    if t.is_empty() { return true }
+    for n in t.nodes { if n.live && n.win != NO_WIN && splits(n, ask) { return true } }
+    false
+}
+
+/// Removes `win`; its sibling takes the whole space they shared.
+pub fn Tree.remove(mut t: Tree, win: u32) {
+    let .Some(at) = t.leaf(win) else { return }
+    let up = t.nodes[at].parent
+    t.nodes[at].live = false
+    if up == NIL {
+        t.root = NIL
+        return
+    }
+    let p = t.nodes[up]
+    let keep = if p.a == at { p.b } else { p.a }
+    let k = t.nodes[keep]
+    t.nodes[up] = Node { parent: p.parent, ..k }
+    if k.win == NO_WIN {
+        t.nodes[k.a].parent = up
+        t.nodes[k.b].parent = up
+    }
+    t.nodes[keep].live = false
+}
+
+pub fn Tree.swap(mut t: Tree, x: u32, y: u32) {
+    let .Some(i) = t.leaf(x) else { return }
+    let .Some(j) = t.leaf(y) else { return }
+    t.nodes[i].win = y
+    t.nodes[j].win = x
+}
+
+/// Puts `new` in the place of `old`.
+pub fn Tree.replace(mut t: Tree, old: u32, new: u32) {
+    let .Some(i) = t.leaf(old) else { return }
+    t.nodes[i].win = new
+}
+
+/// Turns the split that holds `win` by a quarter, and keeps it that way.
+pub fn Tree.toggle_split(mut t: Tree, win: u32) {
+    let .Some(i) = t.leaf(win) else { return }
+    let up = t.nodes[i].parent
+    if up == NIL { return }
+    t.nodes[up].split = if t.nodes[up].stacked { Split.Across } else { Split.Stacked }
+}
+
+/// Which half of a split `win` must be in for `grow` to use that split.
+@derive(Copy, Eq)
+pub enum Half { Either, First, Second }
+
+/// Makes `win` larger by `by` points along one axis, by moving the closest split on that axis.
+/// A pile has no split to move. Needs an earlier `layout`. Returns whether a split moved.
+pub fn Tree.grow(mut t: Tree, win: u32, by: f64, stacked: bool, half: Half) -> bool {
+    let .Some(leaf) = t.leaf(win) else { return false }
+    let at = leaf
+    while t.nodes[at].parent != NIL {
+        let up = t.nodes[at].parent
+        let n = t.nodes[up]
+        let first = n.a == at
+        let fits = match half { .Either => true, .First => first, .Second => !first }
+        if n.stacked == stacked && !n.piled && fits {
+            let one = along(t.nodes[n.a].rect, stacked)
+            let room = one + along(t.nodes[n.b].rect, stacked)
+            if room < 1.0 { return false }
+            t.nodes[up].ratio = std.num.clamp((if first { one + by } else { one - by }) / room, 0.1, 0.9)
+            return true
+        }
+        at = up
+    }
+    false
+}
+
+/// Moves the edge of `win` by `by` points to the right, or down when `stacked`: the far edge when
+/// there's a tile past it, else the near one. So the edge always goes where the arrow points.
+pub fn Tree.push(mut t: Tree, win: u32, by: f64, stacked: bool) -> bool {
+    t.grow(win, by, stacked, .First) || t.grow(win, 0.0 - by, stacked, .Second)
+}
+
+/// Puts `win` on top of the piles it's in.
+pub fn Tree.bring(mut t: Tree, win: u32) {
+    let .Some(leaf) = t.leaf(win) else { return }
+    let at = leaf
+    while t.nodes[at].parent != NIL {
+        let up = t.nodes[at].parent
+        t.nodes[up].second = t.nodes[up].b == at
+        at = up
+    }
+}
+
+/// Whether another window of its pile hides `win`. Needs an earlier `layout`.
+pub fn Tree.is_under(t: Tree, win: u32) -> bool {
+    let .Some(leaf) = t.leaf(win) else { return false }
+    let at = leaf
+    while t.nodes[at].parent != NIL {
+        let up = t.nodes[at].parent
+        if t.nodes[up].piled && t.nodes[up].second != (t.nodes[up].b == at) { return true }
+        at = up
+    }
+    false
+}
+
+/// The next window of the pile that `win` is in, or the one before. `.None` too when a tile beside
+/// `win` on the axis is closer than the pile. Needs an earlier `layout`.
+pub fn Tree.flip(t: Tree, win: u32, back: bool, stacked: bool) -> Option<u32> {
+    let .Some(leaf) = t.leaf(win) else { return .None }
+    let at = leaf
+    while t.nodes[at].parent != NIL {
+        let up = t.nodes[at].parent
+        let n = t.nodes[up]
+        if !n.piled && n.stacked == stacked && (n.b == at) == back { return .None }
+        if n.piled && (n.b == at) == back {
+            let to = if back { n.a } else { n.b }
+            while t.nodes[to].win == NO_WIN { to = if back { t.nodes[to].b } else { t.nodes[to].a } }
+            return .Some(t.nodes[to].win)
+        }
+        at = up
+    }
+    .None
+}
+
+priv fn along(r: hyprblood.geom.Rect, stacked: bool) -> f64 { if stacked { r.h } else { r.w } }
+
+/// Gives every node its rectangle inside `area`, with `gap` points between halves. `mins` holds the
+/// least width and height of the windows known to refuse less; their neighbours make room. Halves
+/// that can't both have what they need turn the other way, or else pile up.
+pub fn Tree.layout(mut t: Tree, area: hyprblood.geom.Rect, gap: f64, mins: Map<u32, hyprblood.geom.Rect>) {
+    if t.root == NIL { return }
+    // Which way a split goes depends on its rectangle, and what it needs on which way it goes. So
+    // the first pass settles the ways, and the second moves the splits to fit the needs.
+    let order = t.divide(area, gap, false)
+    for k in 0..order.len() {
+        let i = order[order.len() - 1 - k]
+        let n = t.nodes[i]
+        if n.win != NO_WIN {
+            t.nodes[i].need = mins.lookup(n.win) ?? hyprblood.geom.Rect {}
+            t.nodes[i].floor = t.nodes[i].need
+            continue
+        }
+        let a = t.nodes[n.a]
+        let b = t.nodes[n.b]
+        t.nodes[i].need = both(a.need, b.need, gap, n.stacked)
+        t.nodes[i].floor = hyprblood.geom.Rect { w: std.num.max(a.floor.w, b.floor.w), h: std.num.max(a.floor.h, b.floor.h) }
+    }
+    let _ = t.divide(area, gap, true)
+}
+
+/// What two halves need together.
+priv fn both(a: hyprblood.geom.Rect, b: hyprblood.geom.Rect, gap: f64, stacked: bool) -> hyprblood.geom.Rect {
+    if stacked {
+        hyprblood.geom.Rect { w: std.num.max(a.w, b.w), h: a.h + b.h + gap }
+    } else {
+        hyprblood.geom.Rect { w: a.w + b.w + gap, h: std.num.max(a.h, b.h) }
+    }
+}
+
+/// Which way split `n` goes so that its halves fit in its rectangle, or `.None` for a pile. Its own
+/// way comes first, and showing every window comes before piling some further down.
+priv fn Tree.way(t: Tree, n: Node, gap: f64) -> Option<bool> {
+    let a = t.nodes[n.a]
+    let b = t.nodes[n.b]
+    for (x, y) in [(a.need, b.need), (a.floor, b.floor)] {
+        if along(both(x, y, gap, n.stacked), n.stacked) <= along(n.rect, n.stacked) { return .Some(n.stacked) }
+        let turned = both(x, y, gap, !n.stacked)
+        if n.split == .Auto && turned.w <= n.rect.w && turned.h <= n.rect.h { return .Some(!n.stacked) }
+    }
+    .None
+}
+
+/// Splits `area` from the root down, and returns the nodes, each after its parent. With `fit`, the
+/// splits leave each half what it needs.
+priv fn Tree.divide(mut t: Tree, area: hyprblood.geom.Rect, gap: f64, fit: bool) -> Vec<u64> {
+    let order: Vec<u64> = []
+    t.nodes[t.root].rect = area
+    let todo: Vec<u64> = [t.root]
+    while todo.len() > 0 {
+        let i = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        order.push(i)
+        let n = t.nodes[i]
+        if n.win != NO_WIN { continue }
+        todo.push(n.a)
+        todo.push(n.b)
+        let r = n.rect
+        t.nodes[i].piled = false
+        let stacked = match n.split { .Auto => r.h > r.w, .Across => false, .Stacked => true }
+        if fit {
+            let .Some(way) = t.way(n, gap) else {
+                t.nodes[i].piled = true
+                t.nodes[n.a].rect = r
+                t.nodes[n.b].rect = r
+                continue
+            }
+            stacked = way
+        }
+        let room = along(r, stacked) - gap
+        let one = std.f64.floor(room * n.ratio)
+        if fit {
+            // Each half gets all it needs if the other can still have its floor.
+            let a = along(t.nodes[n.a].need, stacked)
+            let b = along(t.nodes[n.b].need, stacked)
+            let low = along(t.nodes[n.a].floor, stacked)
+            let high = room - along(t.nodes[n.b].floor, stacked)
+            if a <= high { low = a }
+            if room - b >= low { high = room - b }
+            one = std.num.max(low, std.num.min(one, high))
+        }
+        t.nodes[i].stacked = stacked
+        let two = room - one
+        if stacked {
+            t.nodes[n.a].rect = hyprblood.geom.Rect { h: one, ..r }
+            t.nodes[n.b].rect = hyprblood.geom.Rect { y: r.y + one + gap, h: two, ..r }
+        } else {
+            t.nodes[n.a].rect = hyprblood.geom.Rect { w: one, ..r }
+            t.nodes[n.b].rect = hyprblood.geom.Rect { x: r.x + one + gap, w: two, ..r }
+        }
+    }
+    order
+}
+
+/// The windows with their rectangles from the last `layout`, first halves first.
+pub fn Tree.placed(t: Tree) -> Vec<hyprblood.geom.Placed> {
+    let out: Vec<hyprblood.geom.Placed> = []
+    if t.root == NIL { return out }
+    let todo: Vec<u64> = [t.root]
+    while todo.len() > 0 {
+        let i = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let n = t.nodes[i]
+        if n.win == NO_WIN {
+            todo.push(n.b)
+            todo.push(n.a)
+        } else {
+            out.push(hyprblood.geom.Placed { win: n.win, rect: n.rect })
+        }
+    }
+    out
+}
+
+pub fn Tree.windows(t: Tree) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in t.placed() { out.push(p.win) }
+    out
+}

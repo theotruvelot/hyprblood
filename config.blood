@@ -1,0 +1,366 @@
+/// Reads the settings file. The syntax is Hyprland's: `name = value`, sections in braces, `$variables`
+/// and `bind = MODS, key, dispatcher, argument`. A bad line is reported and skipped.
+namespace hyprblood.config
+
+pub const SHIFT: u32 = 1
+pub const CTRL: u32 = 2
+pub const ALT: u32 = 4
+pub const CMD: u32 = 8
+pub const HYPR: u32 = 16
+
+@derive(Eq, Show)
+pub enum Action {
+    Exec(str)
+    Close
+    Float
+    Fullscreen(hyprblood.world.Full)
+    ToggleSplit
+    Focus(hyprblood.geom.Dir)
+    FocusMonitor(hyprblood.geom.Dir)
+    Move(hyprblood.geom.Dir)
+    Resize { dx: f64, dy: f64 }
+    Workspace(hyprblood.world.Target)
+    Send { to: hyprblood.world.Target, follow: bool }
+    Scratchpad
+    Cycle { back: bool }
+    Undo
+    Redo
+    Tour
+    Help
+    Reload
+    Quit
+}
+
+@derive(Eq, Show)
+pub struct Bind {
+    mods: u32
+    key: str
+    /// The dispatcher and its argument as written, for the help panel.
+    text: str
+    action: Action
+    /// Whether holding the key repeats it (`binde`).
+    repeats: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effect { Float, Tile, Ignore, Workspace { n: u64, silent: bool } }
+
+/// What to do with new windows of an app (`class`: its name or bundle id) or with a `title`.
+@derive(Eq, Show)
+pub struct Rule { effect: Effect, class: str, title: str }
+
+pub struct Config {
+    gap_in: f64 = 5.0
+    gap_out: f64 = 10.0
+    /// The smallest tile a new window should make.
+    min_w: f64 = 600.0
+    min_h: f64 = 400.0
+    border: f64 = 3.0
+    rounding: f64 = 16.0
+    /// Colors as `0xRRGGBBAA`: the border fades from the first to the second.
+    color_a: u32 = 0x33ccffee
+    color_b: u32 = 0x00ff99ee
+    follow_mouse: bool = false
+    caps_is_hypr: bool = true
+    double_tap: bool = true
+    menu_bar: bool = true
+    binds: Vec<Bind> = []
+    rules: Vec<Rule> = []
+    once: Vec<str> = []
+    errors: Vec<str> = []
+}
+
+/// A line that can't be used, and why.
+pub struct Bad { why: str }
+
+priv struct Var { name: str, value: str }
+
+pub fn parse(text: str) -> Config {
+    let c = Config {}
+    let vars: Vec<Var> = []
+    let section: Vec<str> = []
+    let row: u64 = 0
+    for raw in text.lines() {
+        row += 1
+        let line = uncomment(raw).trim()
+        if line.is_empty() { continue }
+        if line == "}" {
+            if section.len() == 0 { c.errors.push("line $row: `}` closes nothing") } else { section.truncate(section.len() - 1) }
+            continue
+        }
+        if line.ends_with("{") {
+            section.push(line[0..line.len() - 1].trim())
+            continue
+        }
+        let eq = line.find("=") catch { NotFound { .. } => line.len() }
+        if eq == line.len() {
+            c.errors.push("line $row: expected `name = value`")
+            continue
+        }
+        let name = line[0..eq].trim()
+        let value = expand(line[eq + 1..line.len()].trim(), vars)
+        if name.starts_with("$") {
+            vars.push(Var { name, value })
+            continue
+        }
+        let full = ""
+        for s in section { full.push("$s:") }
+        full.push(name)
+        try { set(mut c, full, value)? } catch { Bad { why } => c.errors.push("line $row: $why") }
+    }
+    if section.len() > 0 { c.errors.push("the section `${section[0]}` is never closed") }
+    c
+}
+
+/// Drops a comment. As in Hyprland, `##` is a plain `#`.
+priv fn uncomment(line: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '#' {
+            out.push(line[from..i])
+            if i + 1 < line.len() && line.byte(i + 1) == '#' {
+                out.push("#")
+                i += 2
+                from = i
+                continue
+            }
+            return out
+        }
+        i += 1
+    }
+    out.push(line[from..line.len()])
+    out
+}
+
+/// Replaces variables, the longest name first so `$mod` doesn't eat the start of `$modShift`.
+priv fn expand(value: str, vars: [Var]) -> str {
+    if !value.contains("$$") { return value.clone() }
+    let out = value.clone()
+    let len: u64 = 64
+    while len > 1 {
+        for v in vars { if v.name.len() == len { out = out.replace(v.name, v.value) } }
+        len -= 1
+    }
+    out
+}
+
+priv fn set(mut c: Config, name: str, value: str) fails { Bad } {
+    match name {
+        "general:gaps_in" => c.gap_in = points(value)?,
+        "general:gaps_out" => c.gap_out = points(value)?,
+        "dwindle:min_tile" => {
+            let p = words(value)
+            if p.len() != 2 { fail Bad { why: "`min_tile` takes a width and a height" } }
+            c.min_w = signed(p[0])?.to_f64()
+            c.min_h = signed(p[1])?.to_f64()
+        },
+        "general:border_size" => c.border = points(value)?,
+        "general:col.active_border" => {
+            let parts = words(value)
+            c.color_a = color(parts[0])?
+            c.color_b = if parts.len() > 1 && !parts[1].ends_with("deg") { color(parts[1])? } else { c.color_a }
+        },
+        "decoration:rounding" => c.rounding = points(value)?,
+        "input:follow_mouse" => c.follow_mouse = flag(value)?,
+        "input:hypr_key" => match value.lower() {
+            "capslock" | "caps_lock" => c.caps_is_hypr = true,
+            "none" => c.caps_is_hypr = false,
+            _ => fail Bad { why: "`hypr_key` is `capslock` or `none`" },
+        },
+        "input:double_tap_capslock" => c.double_tap = flag(value)?,
+        "misc:menu_bar" => c.menu_bar = flag(value)?,
+        "bind" => c.binds.push(bind(value, false)?),
+        "binde" => c.binds.push(bind(value, true)?),
+        "windowrule" => c.rules.push(rule(value)?),
+        "exec-once" => c.once.push(value.clone()),
+        _ => fail Bad { why: "unknown setting `$name`" },
+    }
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") { if !w.trim().is_empty() { out.push(w.trim()) } }
+    if out.len() == 0 { out.push("") }
+    out
+}
+
+priv fn points(s: str) -> f64 fails { Bad } {
+    let n = std.num.parse_f64(s) catch { _ => fail Bad { why: "`$s` isn't a number" } }
+    if n >= 0.0 && n <= 500.0 { n } else { fail Bad { why: "`$s` must be between 0 and 500" } }
+}
+
+priv fn flag(s: str) -> bool fails { Bad } {
+    match s.lower() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fail Bad { why: "`$s` is neither `true` nor `false`" },
+    }
+}
+
+/// `rgba(33ccffee)`, `rgb(33ccff)` or `0xAARRGGBB`.
+priv fn color(s: str) -> u32 fails { Bad } {
+    if s.starts_with("rgba(") && s.ends_with(")") && s.len() == 14 { return hex(s[5..13])? }
+    if s.starts_with("rgb(") && s.ends_with(")") && s.len() == 11 { return hex("${s[4..10]}ff")? }
+    if s.starts_with("0x") && s.len() == 10 { return hex("${s[4..10]}${s[2..4]}")? }
+    fail Bad { why: "`$s` isn't a color such as `rgba(33ccffee)`" }
+}
+
+priv fn hex(s: str) -> u32 fails { Bad } {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else {
+            fail Bad { why: "`$s` isn't hexadecimal" }
+        }
+        n = n * 16 + d.to_u64()
+    }
+    n.to_u32()
+}
+
+/// Splits at the first `most - 1` commas, so a command may contain some.
+priv fn fields(s: str, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while out.len() + 1 < most {
+        let at = s.find_from(",", from) catch { NotFound { .. } => s.len() }
+        if at == s.len() { break }
+        out.push(s[from..at].trim())
+        from = at + 1
+    }
+    out.push(s[from..s.len()].trim())
+    out
+}
+
+priv fn bind(value: str, repeats: bool) -> Bind fails { Bad } {
+    let f = fields(value, 4)
+    if f.len() < 3 { fail Bad { why: "a bind is `MODS, key, dispatcher, argument`" } }
+    let mods: u32 = 0
+    for m in words(f[0].replace("+", " ").replace("_", " ")) {
+        mods = mods | match m.upper() {
+            "" => 0,
+            "HYPR" | "SUPER" | "MOD4" => HYPR,
+            "SHIFT" => SHIFT,
+            "CTRL" | "CONTROL" => CTRL,
+            "ALT" | "OPTION" | "OPT" => ALT,
+            "CMD" | "COMMAND" => CMD,
+            _ => fail Bad { why: "unknown modifier `$m`" },
+        }
+    }
+    let arg = if f.len() > 3 { f[3].clone() } else { "" }
+    if f[1].is_empty() { fail Bad { why: "the bind has no key" } }
+    // A bare letter would take that letter away from every app.
+    if mods & (HYPR | CTRL | ALT | CMD) == 0 && f[1].len() < 2 { fail Bad { why: "`${f[1]}` needs a modifier besides SHIFT" } }
+    let act = action(f[2], arg)?
+    let text = if arg.is_empty() { f[2].clone() } else { "${f[2]} $arg" }
+    Bind { mods, key: f[1].lower(), text, action: act, repeats }
+}
+
+/// A dispatcher and its argument, as in a bind.
+pub fn action(name: str, arg: str) -> Action fails { Bad } {
+    match name.lower() {
+        "exec" => if arg.is_empty() { fail Bad { why: "`exec` needs a command" } } else { Action.Exec(arg.clone()) },
+        "killactive" => .Close,
+        "togglefloating" => .Float,
+        "fullscreen" => match arg {
+            "" | "0" => .Fullscreen(hyprblood.world.Full.Whole),
+            "1" => .Fullscreen(hyprblood.world.Full.Max),
+            _ => fail Bad { why: "`fullscreen` takes 0 or 1" },
+        },
+        "togglesplit" => .ToggleSplit,
+        "movefocus" => .Focus(dir(arg)?),
+        "focusmonitor" => .FocusMonitor(dir(arg)?),
+        "movewindow" | "swapwindow" => .Move(dir(arg)?),
+        "resizeactive" => {
+            let p = words(arg)
+            if p.len() != 2 { fail Bad { why: "`resizeactive` takes two numbers" } }
+            .Resize { dx: signed(p[0])?.to_f64(), dy: signed(p[1])?.to_f64() }
+        },
+        "workspace" => .Workspace(target(arg)?),
+        "movetoworkspace" => .Send { to: target(arg)?, follow: true },
+        "movetoworkspacesilent" => .Send { to: target(arg)?, follow: false },
+        "togglespecialworkspace" => .Scratchpad,
+        "cyclenext" => .Cycle { back: arg == "prev" },
+        // These three aren't Hyprland's.
+        "tutorial" => .Tour,
+        "undo" => .Undo,
+        "redo" => .Redo,
+        "help" => .Help,
+        "reload" => .Reload,
+        "exit" => .Quit,
+        _ => fail Bad { why: "unknown dispatcher `$name`" },
+    }
+}
+
+priv fn dir(s: str) -> hyprblood.geom.Dir fails { Bad } {
+    match s {
+        "l" | "left" => .Left,
+        "r" | "right" => .Right,
+        "u" | "up" => .Up,
+        "d" | "down" => .Down,
+        _ => fail Bad { why: "`$s` isn't a direction: l, r, u or d" },
+    }
+}
+
+priv fn signed(s: str) -> i64 fails { Bad } {
+    let from: u64 = if s.starts_with("+") { 1 } else { 0 }
+    let n = std.num.parse_i64(s[from..s.len()]) catch { _ => fail Bad { why: "`$s` isn't a whole number" } }
+    if n < 0 - 5000 || n > 5000 { fail Bad { why: "`$s` is out of range" } }
+    n
+}
+
+pub fn target(s: str) -> hyprblood.world.Target fails { Bad } {
+    if s == "previous" { return .Previous }
+    if s == "special" { return .Special }
+    if s.starts_with("e+") || s.starts_with("e-") { return .Existing(signed(s[1..s.len()])?) }
+    if s.starts_with("+") || s.starts_with("-") { return .Step(signed(s)?) }
+    let n = signed(s)?
+    if n < 1 || n > hyprblood.world.LAST_SPACE.to_i64() { fail Bad { why: "workspaces go from 1 to 10" } }
+    .Number(n.to_u64())
+}
+
+/// `windowrule = float, class:Calculator` or `workspace 3 silent, title:Notes`.
+priv fn rule(value: str) -> Rule fails { Bad } {
+    let f = fields(value, 9)
+    let w = words(f[0])
+    let effect: Effect = match w[0] {
+        "float" => .Float,
+        "tile" => .Tile,
+        "ignore" => .Ignore,
+        "workspace" => {
+            if w.len() < 2 { fail Bad { why: "`workspace` needs a number" } }
+            let .Number(n) = target(w[1])? else { fail Bad { why: "`workspace` needs a number" } }
+            .Workspace { n, silent: w.len() > 2 && w[2] == "silent" }
+        },
+        _ => fail Bad { why: "unknown rule `${w[0]}`" },
+    }
+    let r = Rule { effect, class: "", title: "" }
+    for i in 1..f.len() {
+        if f[i].starts_with("class:") {
+            r.class = f[i][6..f[i].len()].trim().lower()
+        } else if f[i].starts_with("title:") {
+            r.title = f[i][6..f[i].len()].trim().lower()
+        } else {
+            fail Bad { why: "a rule matches `class:` or `title:`" }
+        }
+    }
+    if r.class.is_empty() && r.title.is_empty() { fail Bad { why: "the rule matches nothing" } }
+    r
+}
+
+/// Whether a rule covers a window. The class is the whole app name or bundle id; the title is a part.
+pub fn Rule.covers(r: Rule, app: str, bundle: str, title: str) -> bool {
+    let class = r.class.is_empty() || app.lower() == r.class || bundle.lower() == r.class
+    class && (r.title.is_empty() || title.lower().contains(r.title))
+}
+
+pub fn mods_text(mods: u32) -> str {
+    let out = ""
+    if mods & HYPR != 0 { out.push("⇪ ") }
+    if mods & CTRL != 0 { out.push("⌃ ") }
+    if mods & ALT != 0 { out.push("⌥ ") }
+    if mods & SHIFT != 0 { out.push("⇧ ") }
+    if mods & CMD != 0 { out.push("⌘ ") }
+    out
+}

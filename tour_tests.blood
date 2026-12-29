@@ -1,0 +1,34 @@
+namespace hyprblood.tour_tests
+
+test "each card turns only for what it asks" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("hyprblood.conf")? }
+    let t = hyprblood.tour.start(hyprblood.config.parse(text), [1u64, 2])
+    assert t.cards.len() == 5
+    assert t.cards[0].keys == "Caps Lock\t←  →  ↑  ↓" && t.cards[1].keys == "Caps Lock\tShift\t←  →  ↑  ↓"
+    assert t.cards[2].keys == "Caps Lock\tZ" && t.cards[3].keys == "Caps Lock\t3" && t.cards[4].keys == "Caps Lock\tP"
+    assert !t.saw(.Undo) && !t.saw(.Move(.Left))
+    assert t.saw(.Focus(.Right)) && !t.saw(.Focus(.Right))
+    assert t.saw(.Move(.Left)) && t.saw(.Undo) && t.saw(.Workspace(.Number(5))) && t.saw(.Workspace(.Previous))
+    assert !t.saw(.Focus(.Left))
+    assert t.text().starts_with("C'est parti !") && t.text().contains("Caps Lock\tK")
+}
+
+test "cards follow the settings, and what no key does is left out" {
+    let c = hyprblood.config.parse("bind = CTRL ALT, h, movefocus, l\nbind = CTRL ALT, l, movefocus, r\nbind = CMD ALT, up, movefocus, u\nbind = HYPR, p, workspace, previous\n")
+    let t = hyprblood.tour.start(c, [1u64])
+    assert t.cards.len() == 1 && t.cards[0].keys == "Ctrl\tOption\tH  L"
+    let none = hyprblood.tour.start(hyprblood.config.parse(""), [1u64])
+    assert none.cards.len() == 0 && none.text().starts_with("C'est parti !")
+}
+
+test "every card has its six parts" {
+    let text = provide { std.sys.Host } { std.sys.Fs.read_text("hyprblood.conf")? }
+    let t = hyprblood.tour.start(hyprblood.config.parse(text), [1u64])
+    let turns = [hyprblood.config.Action.Focus(.Left), .Move(.Left), .Undo, .Workspace(.Number(2)), .Workspace(.Previous), .Help]
+    for a in turns {
+        assert t.text().split("\n").len() == 6
+        let _ = t.saw(a)
+    }
+    t.on = false
+    assert t.text().is_empty()
+}

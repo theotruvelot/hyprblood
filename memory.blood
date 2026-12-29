@@ -1,0 +1,279 @@
+/// The arrangement on disk, so windows find their place again after hyprblood or the Mac restarts.
+/// The file holds app names, sizes and a hash of each window's title, never the title itself.
+namespace hyprblood.memory
+
+const HEAD: str = "hyprblood layout 1"
+/// Saved windows get numbers from here until a real one takes their seat; macOS counts from 1.
+const GHOST: u32 = 0x80000000
+
+/// A saved window that no real one has taken yet.
+pub struct Seat {
+    ghost: u32
+    /// Its number when it was saved, which holds as long as its app runs.
+    was: u32
+    app: str
+    title: u64
+}
+
+/// A window, as far as it can be recognized later.
+pub struct Name { win: u32, app: str, title: u64 }
+
+pub struct Memory {
+    world: hyprblood.world.World
+    seats: Vec<Seat>
+    /// The least size of each app's windows, for windows that weren't saved.
+    sizes: Map<str, hyprblood.geom.Rect>
+}
+
+pub fn Memory.new() -> Memory { Memory { world: hyprblood.world.World.new(), seats: [], sizes: Map.new() } }
+
+/// How sure a claim is.
+@derive(Copy, Eq)
+pub enum By { Number, Title, App }
+
+/// A file that isn't a layout, or is damaged.
+priv struct Damaged {}
+
+pub fn hash(title: str) -> u64 { std.hash.xxh64(std.bytes.of_str(title), 0) }
+
+pub fn write(w: hyprblood.world.World, names: [Name], sizes: Map<str, hyprblood.geom.Rect>) -> str {
+    let out = "$HEAD\n"
+    for m in w.monitors { out.push("monitor ${m.id} ${m.shows}\n") }
+    out.push("at ${w.at}\n")
+    out.push("previous ${w.previous}\n")
+    for n in names {
+        let least = w.mins.lookup(n.win) ?? hyprblood.geom.Rect {}
+        if w.has(n.win) { out.push("window ${n.win} ${n.title} ${least.w} ${least.h} ${n.app}\n") }
+    }
+    for s in w.spaces {
+        let full: u64 = match s.full { .No => 0, .Max => 1, .Whole => 2 }
+        out.push("space ${s.n} ${s.monitor} $full\n")
+        if !s.tree.is_empty() { out.push("tree${tree_text(s.tree)}\n") }
+        for f in s.floats { out.push("float ${f.win} ${f.rect.x} ${f.rect.y} ${f.rect.w} ${f.rect.h}\n") }
+        if s.recent.len() > 0 {
+            out.push("recent")
+            for r in s.recent { out.push(" $r") }
+            out.push("\n")
+        }
+    }
+    for (app, r) in sizes.entries() { out.push("size ${r.w} ${r.h} $app\n") }
+    out
+}
+
+/// The tree with each split before its halves: `a0.5 12 s0.3 7 9`.
+priv fn tree_text(t: hyprblood.tree.Tree) -> str {
+    let out = ""
+    let todo: Vec<u64> = [t.root]
+    while todo.len() > 0 {
+        let n = t.nodes[todo[todo.len() - 1]]
+        todo.truncate(todo.len() - 1)
+        if n.win != hyprblood.tree.NO_WIN {
+            out.push(" ${n.win}")
+            continue
+        }
+        let way = match n.split { .Auto => "a", .Across => "c", .Stacked => "s" }
+        out.push(" $way${n.ratio}")
+        todo.push(n.b)
+        todo.push(n.a)
+    }
+    out
+}
+
+/// Reads what `write` wrote. A damaged file gives nothing at all, rather than half a layout.
+pub fn read(text: str) -> Option<Memory> {
+    let m = try { parse(text)? } catch { Damaged { .. } => return .None }
+    .Some(m)
+}
+
+priv fn parse(text: str) -> Memory fails { Damaged } {
+    let m = Memory.new()
+    let at: u64 = 0
+    let first = true
+    let seated: Vec<u32> = []
+    for line in text.lines() {
+        if first {
+            if line != HEAD { fail Damaged {} }
+            first = false
+            continue
+        }
+        let f = line.split(" ")
+        match f[0] {
+            "monitor" => {
+                let id = number(f, 1)?
+                let shows = number(f, 2)?
+                if id > 0xffffffff || shows < 1 || shows > hyprblood.world.LAST_SPACE { fail Damaged {} }
+                for o in m.world.monitors { if o.id == id.to_u32() || o.shows == shows { fail Damaged {} } }
+                m.world.monitors.push(hyprblood.world.Monitor { id: id.to_u32(), full: hyprblood.geom.Rect {}, area: hyprblood.geom.Rect {}, shows })
+            },
+            "at" => at = number(f, 1)?,
+            "previous" => {
+                m.world.previous = number(f, 1)?
+                if m.world.previous < 1 || m.world.previous > hyprblood.world.LAST_SPACE { fail Damaged {} }
+            },
+            "window" => {
+                let was = number(f, 1)?
+                if was < 1 || was >= GHOST.to_u64() || m.seats.len() > 1000 { fail Damaged {} }
+                for s in m.seats { if s.was == was.to_u32() { fail Damaged {} } }
+                let least = hyprblood.geom.Rect { w: decimal(f, 3)?, h: decimal(f, 4)? }
+                if least.w < 0.0 || least.h < 0.0 { fail Damaged {} }
+                let ghost = GHOST + m.seats.len().to_u32()
+                if least != (hyprblood.geom.Rect {}) { m.world.mins.insert(ghost, least) }
+                m.seats.push(Seat { ghost, was: was.to_u32(), app: rest(f, 5)?, title: number(f, 2)? })
+            },
+            "space" => {
+                let n = number(f, 1)?
+                let monitor = number(f, 2)?
+                if n > hyprblood.world.LAST_SPACE || monitor > 0xffffffff { fail Damaged {} }
+                for s in m.world.spaces { if s.n == n { fail Damaged {} } }
+                let full: hyprblood.world.Full = match number(f, 3)? { 0 => .No, 1 => .Max, 2 => .Whole, _ => fail Damaged {} }
+                m.world.spaces.push(hyprblood.world.Space { n, monitor: monitor.to_u32(), tree: hyprblood.tree.Tree.new(), floats: [], recent: [], full })
+            },
+            "tree" => {
+                let i = last_space(m)?
+                if !m.world.spaces[i].tree.is_empty() { fail Damaged {} }
+                m.world.spaces[i].tree = tree(f, m.seats, mut seated)?
+            },
+            "float" => {
+                let i = last_space(m)?
+                let win = seat(m.seats, number(f, 1)?, mut seated)?
+                let rect = hyprblood.geom.Rect { x: decimal(f, 2)?, y: decimal(f, 3)?, w: decimal(f, 4)?, h: decimal(f, 5)? }
+                if rect.w < 1.0 || rect.h < 1.0 { fail Damaged {} }
+                m.world.spaces[i].floats.push(hyprblood.geom.Placed { win, rect })
+            },
+            "recent" => {
+                let i = last_space(m)?
+                for k in 1..f.len() {
+                    // A window counts once here, and once in the tree or among the floats.
+                    let win = ghost(m.seats, number(f, k)?)?
+                    if m.world.has(win) || !m.world.spaces[i].holds(win) { fail Damaged {} }
+                    m.world.spaces[i].recent.push(win)
+                }
+            },
+            "size" => {
+                let r = hyprblood.geom.Rect { w: decimal(f, 1)?, h: decimal(f, 2)? }
+                if r.w < 0.0 || r.h < 0.0 { fail Damaged {} }
+                m.sizes.insert(rest(f, 3)?, r)
+            },
+            _ => fail Damaged {},
+        }
+    }
+    if m.world.monitors.len() == 0 || at >= m.world.monitors.len() || m.world.all().len() != seated.len() { fail Damaged {} }
+    m.world.at = at
+    m
+}
+
+priv fn hyprblood.world.Space.holds(s: hyprblood.world.Space, win: u32) -> bool {
+    if s.tree.has(win) { return true }
+    for f in s.floats { if f.win == win { return true } }
+    false
+}
+
+priv fn last_space(m: Memory) -> u64 fails { Damaged } {
+    if m.world.spaces.len() == 0 { fail Damaged {} }
+    m.world.spaces.len() - 1
+}
+
+priv fn number(f: [str], i: u64) -> u64 fails { Damaged } {
+    if i >= f.len() { fail Damaged {} }
+    std.num.parse_u64(f[i]) catch { _ => fail Damaged {} }
+}
+
+priv fn decimal(f: [str], i: u64) -> f64 fails { Damaged } {
+    if i >= f.len() { fail Damaged {} }
+    let n = std.num.parse_f64(f[i]) catch { _ => fail Damaged {} }
+    // Also refuses NaN.
+    if n > 0.0 - 100000.0 && n < 100000.0 { n } else { fail Damaged {} }
+}
+
+/// The words from the `i`th on: an app's name may hold spaces.
+priv fn rest(f: [str], i: u64) -> str fails { Damaged } {
+    if i >= f.len() { fail Damaged {} }
+    let out: Vec<str> = []
+    for k in i..f.len() { out.push(f[k].clone()) }
+    std.text.join(out, " ")
+}
+
+priv fn ghost(seats: [Seat], was: u64) -> u32 fails { Damaged } {
+    for s in seats { if s.was.to_u64() == was { return s.ghost } }
+    fail Damaged {}
+}
+
+/// Like `ghost`, for a place that only one window can have.
+priv fn seat(seats: [Seat], was: u64, mut seated: Vec<u32>) -> u32 fails { Damaged } {
+    let g = ghost(seats, was)?
+    if seated.contains(g) { fail Damaged {} }
+    seated.push(g)
+    g
+}
+
+priv fn tree(f: [str], seats: [Seat], mut seated: Vec<u32>) -> hyprblood.tree.Tree fails { Damaged } {
+    let t = hyprblood.tree.Tree.new()
+    // The splits that still lack a half.
+    let open: Vec<u64> = []
+    for k in 1..f.len() {
+        if k > 1 && open.len() == 0 { fail Damaged {} }
+        let i = t.nodes.len()
+        let parent = if open.len() == 0 { hyprblood.tree.NIL } else { open[open.len() - 1] }
+        let word = f[k]
+        if word.is_empty() { fail Damaged {} }
+        // One earlier version wrote some of these as capitals.
+        let split: Option<hyprblood.tree.Split> = match word.byte(0) { 'a' | 'A' => .Some(.Auto), 'c' | 'C' => .Some(.Across), 's' | 'S' => .Some(.Stacked), _ => .None }
+        let node = hyprblood.tree.Node { parent }
+        if split is .Some(way) {
+            let ratio = std.num.parse_f64(word[1..word.len()]) catch { _ => fail Damaged {} }
+            if !(ratio >= 0.01 && ratio <= 0.99) { fail Damaged {} }
+            node.split = way
+            node.ratio = ratio
+        } else {
+            node.win = seat(seats, number(f, k)?, mut seated)?
+        }
+        t.nodes.push(node)
+        if parent == hyprblood.tree.NIL {
+            t.root = i
+        } else if t.nodes[parent].a == hyprblood.tree.NIL {
+            t.nodes[parent].a = i
+        } else {
+            t.nodes[parent].b = i
+            open.truncate(open.len() - 1)
+        }
+        if split.is_some() { open.push(i) }
+    }
+    if open.len() > 0 || t.root == hyprblood.tree.NIL { fail Damaged {} }
+    t
+}
+
+/// Fits the saved displays to those plugged in now. One that is gone lends its workspaces to one
+/// that is new, since macOS may number the same display otherwise after a restart.
+pub fn Memory.fit(mut m: Memory, now: [hyprblood.world.Monitor]) {
+    let fresh: Vec<u32> = []
+    for n in now {
+        let known = false
+        for o in m.world.monitors { if o.id == n.id { known = true } }
+        if !known { fresh.push(n.id) }
+    }
+    let k: u64 = 0
+    for i in 0..m.world.monitors.len() {
+        let old = m.world.monitors[i].id
+        let gone = true
+        for n in now { if n.id == old { gone = false } }
+        if !gone || k >= fresh.len() { continue }
+        m.world.monitors[i].id = fresh[k]
+        for s in mut m.world.spaces { if s.monitor == old { s.monitor = fresh[k] } }
+        k += 1
+    }
+    m.world.set_monitors(now)
+}
+
+/// Gives window `n` the seat of a saved one, if there's one it matches. Returns whether it did.
+pub fn Memory.claim(mut m: Memory, n: Name, by: By) -> bool {
+    for i in 0..m.seats.len() {
+        let s = m.seats[i].clone()
+        let fits = s.app == n.app && match by { .Number => s.was == n.win, .Title => s.title == n.title, .App => true }
+        if fits && m.world.has(s.ghost) && !m.world.has(n.win) {
+            m.world.replace(s.ghost, n.win)
+            m.seats.retain { x => x.ghost != s.ghost }
+            return true
+        }
+    }
+    false
+}

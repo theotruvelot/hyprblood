@@ -1,0 +1,55 @@
+namespace hyprblood.config_tests
+
+priv fn only(line: str) -> hyprblood.config.Bind fails { std.NotFound } {
+    let c = hyprblood.config.parse(line)
+    c.binds.get(0)?
+}
+
+test "the settings that ship have no mistakes" {
+    provide { std.sys.Host } {
+        let c = hyprblood.config.parse(std.sys.Fs.read_text("hyprblood.conf")?)
+        assert c.errors.len() == 0
+        assert c.binds.len() > 40
+        assert c.color_a == 0x33ccffee && c.color_b == 0x00ff99ee
+        // No key does two things.
+        for i in 0..c.binds.len() {
+            for j in (i + 1)..c.binds.len() {
+                assert !(c.binds[i].mods == c.binds[j].mods && c.binds[i].key == c.binds[j].key)
+            }
+        }
+    }
+}
+
+test "sections, comments and variables" {
+    let c = hyprblood.config.parse("$$mod = HYPR # caps\n$$modx = CTRL ALT\ngeneral {\n  gaps_in = 7 # inner\n}\nbind = $$modx SHIFT, H, movefocus, l\nbind = $$mod, X, exec, echo ##1, two\n")
+    assert c.errors.len() == 0
+    assert c.gap_in == 7.0
+    assert c.binds[0].mods == hyprblood.config.CTRL | hyprblood.config.ALT | hyprblood.config.SHIFT
+    assert c.binds[1].mods == hyprblood.config.HYPR
+    assert c.binds[1].action == .Exec("echo #1, two")
+}
+
+test "dispatchers read their arguments" {
+    assert only("bind = HYPR, a, resizeactive, -60 0")?.action == .Resize { dx: 0.0 - 60.0, dy: 0.0 }
+    assert only("bind = HYPR, a, workspace, e-1")?.action == .Workspace(hyprblood.world.Target.Existing(0 - 1))
+    assert only("bind = HYPR, a, movetoworkspacesilent, special")?.action == .Send { to: .Special, follow: false }
+    assert only("binde = HYPR, a, killactive")?.repeats
+}
+
+test "a bad line names itself and leaves the rest alone" {
+    let c = hyprblood.config.parse("bind = HYPR, a, fly\ngeneral:gaps_in = wide\nbind = HYPR, b, killactive\nbind = SHIFT, a, killactive\nbind = HYPR, c, workspace, 11\nnonsense\n")
+    assert c.binds.len() == 1
+    assert c.errors.len() == 5
+    assert c.errors[0] == "line 1: unknown dispatcher `fly`"
+    assert c.errors[4].starts_with("line 6:")
+}
+
+test "rules match an app by name or bundle id, and a title in part" {
+    let c = hyprblood.config.parse("windowrule = workspace 3 silent, class:Slack\nwindowrule = float, class:com.apple.finder, title:Info\n")
+    assert c.errors.len() == 0
+    assert c.rules[0].effect == .Workspace { n: 3, silent: true }
+    assert c.rules[0].covers("Slack", "com.tinyspeck.slackmacgap", "general")
+    assert !c.rules[0].covers("Slackline", "x", "")
+    assert c.rules[1].covers("Finder", "com.apple.finder", "Photos info")
+    assert !c.rules[1].covers("Finder", "com.apple.finder", "Photos")
+}

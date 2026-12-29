@@ -1,0 +1,18 @@
+/// A tiling window manager for macOS, after Hyprland. Blood holds every rule; `mac/shim.m` is the
+/// thin part that talks to Accessibility, the keyboard and AppKit.
+Package {
+    name: "hyprblood"
+    entry: "hyprblood.main"
+    toolchain: "0.0.25"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Tty, .Random]
+    ffi: Ffi {
+        symbols: ["hc_*"]
+        macos: Link {
+            c_sources: ["mac/shim.m"]
+            include_dirs: ["mac"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "ColorSync", "IOKit", "QuartzCore"]
+        }
+    }
+}

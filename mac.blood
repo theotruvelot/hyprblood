@@ -1,0 +1,87 @@
+/// The macOS calls that `mac/shim.m` offers. The structs match `mac/shim.h`.
+namespace hyprblood.mac
+
+@repr(C) @derive(Copy)
+pub struct Event { kind: u32 = 0, id: u32 = 0, x: f64 = 0.0, y: f64 = 0.0 }
+
+pub const KEY: u32 = 1
+pub const SYNC: u32 = 2
+pub const FOCUS: u32 = 3
+pub const QUIT: u32 = 4
+pub const RELOAD: u32 = 5
+pub const DISPLAYS: u32 = 6
+pub const COMMAND: u32 = 7
+pub const DROP: u32 = 8
+pub const DRAG: u32 = 9
+pub const MOUSE: u32 = 10
+pub const SETTLE: u32 = 11
+pub const TOUR: u32 = 12
+pub const TOUR_END: u32 = 13
+
+pub const FLOAT: u32 = 1
+pub const UNMANAGED: u32 = 2
+/// `key_code` when no key types the name.
+pub const NO_KEY: u32 = 0xffff
+
+@repr(C) @derive(Copy)
+pub struct Window { id: u32 = 0, flags: u32 = 0, was: u32 = 0, pad: u32 = 0, x: f64 = 0.0, y: f64 = 0.0, w: f64 = 0.0, h: f64 = 0.0 }
+
+pub fn Window.rect(w: Window) -> hyprblood.geom.Rect { hyprblood.geom.Rect { x: w.x, y: w.y, w: w.w, h: w.h } }
+
+@repr(C) @derive(Copy)
+pub struct Display {
+    id: u32 = 0
+    pad: u32 = 0
+    fx: f64 = 0.0
+    fy: f64 = 0.0
+    fw: f64 = 0.0
+    fh: f64 = 0.0
+    ax: f64 = 0.0
+    ay: f64 = 0.0
+    aw: f64 = 0.0
+    ah: f64 = 0.0
+}
+
+pub extern service Mac {
+    fn app() = "hc_app"
+    fn alone() -> bool = "hc_alone"
+    fn trusted(ask: bool) -> bool = "hc_trusted"
+    fn wait(ms: u32) = "hc_wait"
+    fn watch(guarded: bool) = "hc_watch"
+    fn wait_exit(pid: u32) = "hc_wait_exit"
+    fn watch_mouse(on: bool) = "hc_watch_mouse"
+    fn restore() = "hc_restore"
+    fn next(mut e: Event) = "hc_next"
+    fn now_ms() -> u64 = "hc_now_ms"
+    fn settle_after(ms: u32) = "hc_settle_after"
+
+    fn sync(front_first: bool) -> u64 = "hc_sync"
+    fn window(i: u64, mut w: Window) = "hc_window"
+    fn window_text(win: u32, what: u32, mut out: [u8]) -> u64 = "hc_window_text"
+    fn frame(win: u32, mut w: Window) -> bool = "hc_frame"
+    fn place(win: u32, x: f64, y: f64, w: f64, h: f64, parked: bool) = "hc_place"
+    fn focus(win: u32) = "hc_focus"
+    fn focus_none() = "hc_focus_none"
+    fn raise(win: u32) = "hc_raise"
+    fn focused() -> u32 = "hc_focused"
+    fn close(win: u32) = "hc_close"
+
+    fn displays() -> u64 = "hc_displays"
+    fn display(i: u64, mut d: Display) = "hc_display"
+
+    fn keys_start() -> bool = "hc_keys_start"
+    fn keys_set(packed: [u32], double_tap: bool) = "hc_keys_set"
+    fn key_code(name: [u8]) -> u32 = "hc_key_code"
+    fn caps(on: bool) -> bool = "hc_caps"
+
+    fn border(x: f64, y: f64, w: f64, h: f64, thick: f64, radius: f64, a: u32, b: u32) = "hc_border"
+    fn help(text: [u8], x: f64, y: f64) = "hc_help"
+    fn status(text: [u8]) = "hc_status"
+    fn card(text: [u8], x: f64, y: f64) = "hc_card"
+    fn welcome(on: bool) = "hc_welcome"
+
+    fn command(mut out: [u8]) -> u64 = "hc_command"
+    fn post_command(text: [u8]) = "hc_post_command"
+    fn exec(command: [u8]) = "hc_exec"
+    fn resource(name: [u8], mut out: [u8]) -> u64 = "hc_resource"
+}

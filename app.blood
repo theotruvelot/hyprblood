@@ -1,0 +1,670 @@
+/// Connects the rules in `world.blood` to macOS: takes events, changes the world, then moves only
+/// the windows whose place changed.
+namespace hyprblood.app
+
+pub struct App {
+    world: hyprblood.world.World
+    config: hyprblood.config.Config
+    /// Where each window was last put.
+    applied: Map<u32, hyprblood.geom.Rect>
+    /// New windows to put in place a second time: some apps move theirs just after opening it.
+    fresh: Vec<u32>
+    ignored: Vec<u32>
+    /// The window that macOS was last asked to focus.
+    asked: u32
+    /// Until this time, macOS picking a window on a hidden workspace doesn't switch to it. When a
+    /// window closes, macOS picks the next one by itself.
+    quiet_until: u64
+    dragging: bool
+    history: hyprblood.history.History
+    /// The arrangement from the last run, and until when a new window may take its place there: after
+    /// a restart of the Mac, apps open one by one.
+    memory: hyprblood.memory.Memory
+    claims_until: u64
+    /// Whether the user has moved windows since the start, which outranks what was saved.
+    rearranged: bool
+    /// Whether there's something to save. Closing a window alone isn't: when the Mac shuts down,
+    /// every app closes first, and that must not empty the file.
+    keep: bool
+    /// The app of each window, as its bundle id.
+    names: Map<u32, str>
+    /// The least size of each app's windows, and those seen once: a second look has to confirm.
+    sizes: Map<str, hyprblood.geom.Rect>
+    tight: Map<u32, hyprblood.geom.Rect>
+    /// Windows whose least size is only what another window of their app had.
+    guessed: Vec<u32>
+    tour: hyprblood.tour.Tour
+    /// Where the tutorial's card is: it stays on the display it started on.
+    tour_x: f64
+    tour_y: f64
+}
+
+const CLAIMS_MS: u64 = 120000
+/// A terminal rounds its size to whole characters, so a little too large says nothing.
+const SLACK: f64 = 24.0
+
+pub fn App.new() -> App {
+    App {
+        world: hyprblood.world.World.new(), config: hyprblood.config.Config {}, applied: Map.new(),
+        fresh: [], ignored: [], asked: 0, quiet_until: 0, dragging: false,
+        history: hyprblood.history.History.new(), memory: hyprblood.memory.Memory.new(), claims_until: 0,
+        rearranged: false, keep: false, names: Map.new(), sizes: Map.new(), tight: Map.new(), guessed: [],
+        tour: hyprblood.tour.Tour.new(), tour_x: 0.0, tour_y: 0.0,
+    }
+}
+
+pub fn run() -> u8 needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    hyprblood.mac.Mac.app()
+    if !hyprblood.mac.Mac.alone() {
+        std.sys.Stdio.eprintln("hyprblood is already running")
+        return 1
+    }
+    if !hyprblood.mac.Mac.trusted(false) {
+        std.sys.Stdio.eprintln("waiting for System Settings > Privacy & Security > Accessibility > hyprblood")
+        hyprblood.mac.Mac.welcome(true)
+        while !hyprblood.mac.Mac.trusted(false) { hyprblood.mac.Mac.wait(500) }
+        hyprblood.mac.Mac.welcome(false)
+    }
+    let app = App.new()
+    hyprblood.mac.Mac.watch(true)
+    if !hyprblood.mac.Mac.keys_start() {
+        std.sys.Stdio.eprintln("macOS refused the keyboard tap; turn Accessibility off and on again for hyprblood")
+        return 1
+    }
+    app.displays()
+    app.load()
+    app.remember()
+    app.sync(true)
+    app.keep = true
+    let front = hyprblood.mac.Mac.focused()
+    app.world.focus(front)
+    app.asked = app.world.focused()
+    app.render()
+    for c in app.config.once { hyprblood.mac.Mac.exec(c) }
+    std.sys.Stdio.eprintln("hyprblood runs, with ${app.world.all().len()} windows")
+    if !(std.sys.Fs.exists(toured_path()) ?? true) { app.start_tour() }
+    while true {
+        let e = hyprblood.mac.Event {}
+        hyprblood.mac.Mac.next(mut e)
+        if app.on_event(e) { break }
+    }
+    if app.keep { app.save() }
+    hyprblood.mac.Mac.restore()
+    0
+}
+
+/// Handles one event. Returns whether to quit.
+priv fn App.on_event(mut app: App, e: hyprblood.mac.Event) -> bool needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match e.kind {
+        hyprblood.mac.KEY => {
+            if e.id.to_u64() >= app.config.binds.len() { return false }
+            let act = app.config.binds[e.id.to_u64()].action.clone()
+            app.keep = true
+            if app.act(act) { return true }
+        },
+        hyprblood.mac.SYNC => app.sync(false),
+        hyprblood.mac.FOCUS => app.took_focus(e.id != 0),
+        hyprblood.mac.QUIT => return true,
+        hyprblood.mac.RELOAD => app.load(),
+        hyprblood.mac.TOUR => app.start_tour(),
+        hyprblood.mac.TOUR_END => {
+            app.tour.on = false
+            app.show_card()
+            note_toured()
+            return false
+        },
+        hyprblood.mac.DISPLAYS => {
+            app.displays()
+            app.history.clear()
+            // macOS moves windows itself when a display goes, so none is where it was put.
+            app.applied.clear()
+        },
+        hyprblood.mac.COMMAND => {
+            let line = read({ mut out => hyprblood.mac.Mac.command(mut out) })
+            app.keep = true
+            if app.command(line) { return true }
+        },
+        hyprblood.mac.DRAG => {
+            app.dragging = true
+            hyprblood.mac.Mac.border(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+            return false
+        },
+        hyprblood.mac.DROP => {
+            app.dragging = false
+            let w = hyprblood.mac.Window {}
+            if hyprblood.mac.Mac.frame(e.id, mut w) {
+                let before = app.world.clone()
+                app.world.dropped(e.id, w.rect(), e.x, e.y)
+                app.size_changed(e.id)
+                app.changed(before, 0)
+            }
+            app.keep = true
+            let _ = app.applied.remove(e.id)
+        },
+        hyprblood.mac.MOUSE => {
+            if app.dragging { return false }
+            let win = app.world.hit(e.x, e.y)
+            if win == 0 || win == app.world.focused() { return false }
+            app.world.focus(win)
+        },
+        hyprblood.mac.SETTLE => {
+            for f in app.fresh { let _ = app.applied.remove(f) }
+            app.fresh.clear()
+            let again = app.learn()
+            app.render()
+            if again { hyprblood.mac.Mac.settle_after(300) } else { app.save_when_ready() }
+            return false
+        },
+        _ => {},
+    }
+    app.render()
+    false
+}
+
+/// Lets C fill a buffer, and takes what it wrote as text.
+priv fn read(fill: (mut [u8]) -> u64) -> str {
+    let buf: Vec<u8> = Vec.filled(1024, 0)
+    let n = fill(mut buf)
+    std.text.from_utf8_slice(buf[0..std.num.min(n, 1024)]) ?? ""
+}
+
+priv fn App.displays(mut app: App) needs { hyprblood.mac.Mac } {
+    let all: Vec<hyprblood.world.Monitor> = []
+    for i in 0..hyprblood.mac.Mac.displays() {
+        let d = hyprblood.mac.Display {}
+        hyprblood.mac.Mac.display(i, mut d)
+        all.push(hyprblood.world.Monitor {
+            id: d.id,
+            full: hyprblood.geom.Rect { x: d.fx, y: d.fy, w: d.fw, h: d.fh },
+            area: hyprblood.geom.Rect { x: d.ax, y: d.ay, w: d.aw, h: d.ah },
+        })
+    }
+    app.world.set_monitors(all)
+}
+
+/// Where the settings are: `$HYPRBLOOD_CONFIG`, else `~/.config`, else the ones that ship.
+pub fn settings_path() -> str needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("HYPRBLOOD_CONFIG") is .Some(p) { return p.clone() }
+    let mine = std.path.join(std.sys.Env.var("HOME") ?? "", ".config/hyprblood/hyprblood.conf")
+    if std.sys.Fs.exists(mine) ?? false { return mine }
+    read({ mut out => hyprblood.mac.Mac.resource("hyprblood.conf", mut out) })
+}
+
+/// Reads the settings. Binds get their key codes here, since those depend on the keyboard layout.
+pub fn load_config() -> hyprblood.config.Config needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env } {
+    let path = settings_path()
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            return hyprblood.config.Config { errors: ["can't read $path"] }
+        },
+    }
+    let c = hyprblood.config.parse(text)
+    for b in c.binds {
+        if hyprblood.mac.Mac.key_code(b.key) == hyprblood.mac.NO_KEY { c.errors.push("no key types `${b.key}` on this keyboard") }
+    }
+    c
+}
+
+priv fn App.load(mut app: App) needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    app.config = load_config()
+    app.world.gap_in = app.config.gap_in
+    app.world.gap_out = app.config.gap_out
+    app.world.least = hyprblood.geom.Rect { w: app.config.min_w, h: app.config.min_h }
+    let packed: Vec<u32> = []
+    for b in app.config.binds {
+        let again: u32 = if b.repeats { 1 } else { 0 }
+        packed.push(hyprblood.mac.Mac.key_code(b.key) | b.mods << 16 | again << 24)
+    }
+    hyprblood.mac.Mac.keys_set(packed, app.config.double_tap)
+    hyprblood.mac.Mac.watch_mouse(app.config.follow_mouse)
+    if !hyprblood.mac.Mac.caps(app.config.caps_is_hypr) { std.sys.Stdio.eprintln("macOS refused the Caps Lock mapping") }
+    if !app.config.menu_bar { hyprblood.mac.Mac.status("") }
+    if app.config.errors.len() > 0 {
+        for e in app.config.errors { std.sys.Stdio.eprintln("settings: $e") }
+        app.panel("Settings\t${std.text.join(app.config.errors, "\n\t")}")
+    }
+}
+
+/// Takes in the windows that came and went.
+priv fn App.sync(mut app: App, starting: bool) needs { hyprblood.mac.Mac } {
+    let seen: Vec<u32> = []
+    // At the start the windows in front get the workspace on screen, and the rest may overflow.
+    let n = hyprblood.mac.Mac.sync(starting)
+    let came = false
+    if starting { app.restore(n) }
+    for i in 0..n {
+        let w = hyprblood.mac.Window {}
+        hyprblood.mac.Mac.window(i, mut w)
+        if w.was != 0 && app.world.has(w.was) {
+            app.world.replace(w.was, w.id)
+            app.history.replace(w.was, w.id)
+            app.memory.world.replace(w.was, w.id)
+            if app.names.lookup(w.was) is .Some(name) { app.names.insert(w.id, name) }
+            let _ = app.applied.remove(w.was)
+            if app.asked == w.was { app.asked = w.id }
+        }
+        if w.flags & hyprblood.mac.UNMANAGED != 0 { continue }
+        seen.push(w.id)
+        if app.world.has(w.id) || app.ignored.contains(w.id) { continue }
+        app.adopt(w, starting)
+        came = true
+    }
+    app.ignored.retain { i => seen.contains(i) }
+    for win in app.world.all() {
+        if !seen.contains(win) {
+            app.world.remove(win)
+            let _ = app.applied.remove(win)
+            let _ = app.names.remove(win)
+            let _ = app.tight.remove(win)
+            let _ = app.world.mins.remove(win)
+            app.guessed.retain { g => g != win }
+            app.quiet_until = hyprblood.mac.Mac.now_ms() + 400
+        }
+    }
+    if came { hyprblood.mac.Mac.settle_after(300) }
+}
+
+/// What makes a window recognizable after a restart.
+priv fn name_of(win: u32) -> hyprblood.memory.Name needs { hyprblood.mac.Mac } {
+    let app = read({ mut out => hyprblood.mac.Mac.window_text(win, 1, mut out) })
+    if app.is_empty() { app = read({ mut out => hyprblood.mac.Mac.window_text(win, 0, mut out) }) }
+    let title = read({ mut out => hyprblood.mac.Mac.window_text(win, 2, mut out) })
+    hyprblood.memory.Name { win, app: app.replace("\n", " "), title: hyprblood.memory.hash(title) }
+}
+
+/// Notes which app a window is of, and what is known of its least size: its own from the last run,
+/// else that of its app.
+priv fn App.meet(mut app: App, name: hyprblood.memory.Name) {
+    app.names.insert(name.win, name.app.clone())
+    if app.memory.world.has(name.win) {
+        if app.memory.world.mins.lookup(name.win) is .Some(own) { let _ = app.world.learn(name.win, own) }
+    } else if app.sizes.lookup(name.app) is .Some(least) {
+        let _ = app.world.learn(name.win, least)
+        app.guessed.push(name.win)
+    }
+}
+
+/// Whether the settings say to leave this window alone.
+priv fn App.ignores(app: App, win: u32) -> bool needs { hyprblood.mac.Mac } {
+    let name = read({ mut out => hyprblood.mac.Mac.window_text(win, 0, mut out) })
+    let bundle = read({ mut out => hyprblood.mac.Mac.window_text(win, 1, mut out) })
+    let title = read({ mut out => hyprblood.mac.Mac.window_text(win, 2, mut out) })
+    for r in app.config.rules { if r.effect == .Ignore && r.covers(name, bundle, title) { return true } }
+    false
+}
+
+/// At the start, puts the first `n` windows of the list where they were when hyprblood last ran.
+priv fn App.restore(mut app: App, n: u64) needs { hyprblood.mac.Mac } {
+    if app.memory.seats.len() == 0 { return }
+    let all: Vec<hyprblood.mac.Window> = []
+    let names: Vec<hyprblood.memory.Name> = []
+    for i in 0..n {
+        let w = hyprblood.mac.Window {}
+        hyprblood.mac.Mac.window(i, mut w)
+        if w.flags & hyprblood.mac.UNMANAGED != 0 || app.ignores(w.id) { continue }
+        all.push(w)
+        names.push(name_of(w.id))
+    }
+    // The surest matches first, so no window takes a seat that another one is known to own.
+    for by in [hyprblood.memory.By.Number, hyprblood.memory.By.Title, hyprblood.memory.By.App] {
+        for i in 0..all.len() {
+            // A dialog isn't the window its app had before.
+            if by == .App && all[i].flags & hyprblood.mac.FLOAT != 0 { continue }
+            let _ = app.memory.claim(names[i], by)
+        }
+    }
+    for i in 0..all.len() {
+        let win = all[i].id
+        if !app.memory.world.has(win) { continue }
+        app.meet(names[i])
+        app.world.add(win, all[i].rect(), app.memory.world.is_float(win), app.world.under(all[i].rect()))
+        app.fresh.push(win)
+    }
+    app.world.recall(app.memory.world, true)
+}
+
+/// Lets a window that opens soon after the start take its place from the last run.
+priv fn App.claims(mut app: App, w: hyprblood.mac.Window, name: hyprblood.memory.Name) -> bool needs { hyprblood.mac.Mac } {
+    let now = hyprblood.mac.Mac.now_ms()
+    if now >= app.claims_until || app.memory.seats.len() == 0 { return false }
+    let dialog = w.flags & hyprblood.mac.FLOAT != 0
+    if !app.memory.claim(name, .Title) && (dialog || !app.memory.claim(name, .App)) { return false }
+    let .Some(n) = app.memory.world.where_is(w.id) else { return false }
+    app.meet(name)
+    app.world.open(n, app.memory.world.home(n))
+    app.world.add(w.id, app.world.centered(w.rect()), app.memory.world.is_float(w.id), n)
+    if !app.rearranged { app.world.recall(app.memory.world, false) }
+    // Its app comes to the front now, which shouldn't switch to its workspace.
+    app.quiet_until = now + 1500
+    app.fresh.push(w.id)
+    app.keep = true
+    true
+}
+
+/// Gives a new window its place, by the rules in the settings.
+priv fn App.adopt(mut app: App, w: hyprblood.mac.Window, starting: bool) needs { hyprblood.mac.Mac } {
+    let name = read({ mut out => hyprblood.mac.Mac.window_text(w.id, 0, mut out) })
+    let bundle = read({ mut out => hyprblood.mac.Mac.window_text(w.id, 1, mut out) })
+    let title = read({ mut out => hyprblood.mac.Mac.window_text(w.id, 2, mut out) })
+    let float = w.flags & hyprblood.mac.FLOAT != 0
+    let to = if starting { app.world.under(w.rect()) } else { app.world.current() }
+    let follow = false
+    let ruled = false
+    for r in app.config.rules {
+        if r.covers(name, bundle, title) {
+            match r.effect {
+                .Float => float = true,
+                .Tile => float = false,
+                .Ignore => {
+                    app.ignored.push(w.id)
+                    return
+                },
+                .Workspace { n, silent } => {
+                    to = n
+                    ruled = true
+                    follow = !silent && !starting
+                },
+            }
+        }
+    }
+    let known = name_of(w.id)
+    if !starting && app.claims(w, known) { return }
+    app.meet(known)
+    let rect = if app.world.on_screen(w.rect()) { w.rect() } else { app.world.centered(w.rect()) }
+    if starting && !float && !ruled { to = app.world.roomy(w.id, to) }
+    app.world.add(w.id, rect, float, to)
+    if !float { app.keep = true }
+    // A floating window is already where it belongs, unless its workspace is hidden.
+    if float { app.applied.insert(w.id, w.rect()) } else { app.fresh.push(w.id) }
+    if follow { app.world.focus(w.id) }
+}
+
+/// macOS gave a window the keyboard: after a click, Command-Tab, or a window closing.
+priv fn App.took_focus(mut app: App, activated: bool) needs { hyprblood.mac.Mac } {
+    let win = hyprblood.mac.Mac.focused()
+    if win == 0 || !app.world.has(win) || win == app.world.focused() { return }
+    if app.world.is_visible(win) || (activated && hyprblood.mac.Mac.now_ms() >= app.quiet_until) {
+        app.world.focus(win)
+        app.asked = win
+    } else {
+        // `render` takes the focus back.
+        app.asked = win
+    }
+}
+
+/// Records a change to the arrangement, so it can be undone.
+priv fn App.changed(mut app: App, before: hyprblood.world.World, resized: u32) needs { hyprblood.mac.Mac } {
+    if app.history.note(before, app.world, resized, hyprblood.mac.Mac.now_ms()) { app.rearranged = true }
+}
+
+/// Carries out a dispatcher, and records it if it moved windows. Returns whether to quit.
+priv fn App.act(mut app: App, a: hyprblood.config.Action) -> bool needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if app.tour.saw(a) { app.show_card() }
+    let resized: u32 = match a {
+        .Resize { .. } => app.world.focused(),
+        .Float | .Fullscreen(_) | .ToggleSplit | .Move(_) | .Send { .. } => 0,
+        _ => return app.obey(a),
+    }
+    let before = app.world.clone()
+    let _ = app.obey(a)
+    app.changed(before, resized)
+    false
+}
+
+priv fn App.obey(mut app: App, a: hyprblood.config.Action) -> bool needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match a {
+        .Exec(command) => hyprblood.mac.Mac.exec(command),
+        .Close => hyprblood.mac.Mac.close(app.world.focused()),
+        .Float => app.world.toggle_float(),
+        .Fullscreen(kind) => app.world.toggle_full(kind),
+        .ToggleSplit => app.world.toggle_split(),
+        .Focus(d) => app.world.move_focus(d),
+        .FocusMonitor(d) => app.world.focus_monitor(d),
+        .Move(d) => app.world.move_window(d),
+        .Resize { dx, dy } => app.world.resize(dx, dy),
+        .Workspace(t) => {
+            if app.world.resolve(t) is .Some(n) {
+                if n == hyprblood.world.SPECIAL { app.scratchpad() } else { app.world.go(n) }
+            }
+            app.quiet_until = hyprblood.mac.Mac.now_ms() + 250
+        },
+        .Send { to, follow } => {
+            if app.world.resolve(to) is .Some(n) { app.world.send(app.world.focused(), n, follow) }
+            app.quiet_until = hyprblood.mac.Mac.now_ms() + 250
+        },
+        .Scratchpad => app.scratchpad(),
+        .Cycle { back } => app.world.cycle(back),
+        .Undo => {
+            if app.history.undo(mut app.world) { app.rearranged = true }
+            app.quiet_until = hyprblood.mac.Mac.now_ms() + 250
+        },
+        .Redo => {
+            if app.history.redo(mut app.world) { app.rearranged = true }
+            app.quiet_until = hyprblood.mac.Mac.now_ms() + 250
+        },
+        .Tour => app.start_tour(),
+        .Help => app.panel(app.keys_text()),
+        .Reload => app.load(),
+        .Quit => return true,
+    }
+    false
+}
+
+priv fn App.scratchpad(mut app: App) needs { hyprblood.mac.Mac } {
+    app.world.toggle_special()
+    app.quiet_until = hyprblood.mac.Mac.now_ms() + 250
+    if !app.world.special { return }
+    for win in app.world.all() {
+        if app.world.where_is(win) == Option.Some(hyprblood.world.SPECIAL) { hyprblood.mac.Mac.raise(win) }
+    }
+}
+
+/// A dispatcher from `hyprblood dispatch`. Any program can post one, even from a sandbox that
+/// keeps it from starting others, so `exec` isn't allowed here.
+priv fn App.command(mut app: App, line: str) -> bool needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let at = line.find(" ") catch { NotFound { .. } => line.len() }
+    let arg = if at < line.len() { line[at + 1..line.len()].trim() } else { "" }
+    let a = try { hyprblood.config.action(line[0..at], arg)? } catch {
+        hyprblood.config.Bad { why } => {
+            std.sys.Stdio.eprintln("dispatch: $why")
+            return false
+        },
+    }
+    if a is .Exec(_) {
+        std.sys.Stdio.eprintln("dispatch: `exec` only works in a bind")
+        return false
+    }
+    app.act(a)
+}
+
+priv fn App.panel(app: App, text: str) needs { hyprblood.mac.Mac } {
+    if app.world.monitors.len() == 0 { return }
+    let a = app.world.monitors[app.world.at].area
+    hyprblood.mac.Mac.help(text, a.mid_x(), a.mid_y())
+}
+
+priv fn App.keys_text(app: App) -> str {
+    let out = ""
+    for b in app.config.binds {
+        if !out.is_empty() { out.push("\n") }
+        out.push("${hyprblood.config.mods_text(b.mods)}${b.key}\t${b.text}")
+    }
+    out
+}
+
+/// Makes the screen match the world.
+priv fn App.render(mut app: App) needs { hyprblood.mac.Mac } {
+    let places = app.world.places()
+    let moved = false
+    // Windows that appear go first, so the desktop doesn't flash between two workspaces.
+    for shown in [true, false] {
+        for p in places {
+            if p.shown == shown && app.applied.lookup(p.win) != Option.Some(p.rect) {
+                hyprblood.mac.Mac.place(p.win, p.rect.x, p.rect.y, p.rect.w, p.rect.h, !shown)
+                app.applied.insert(p.win, p.rect)
+                moved = true
+                let w = hyprblood.mac.Window {}
+                if shown && hyprblood.mac.Mac.frame(p.win, mut w) && (w.w > p.rect.w + 2.0 || w.h > p.rect.h + 2.0) {
+                    let r = app.world.kept_in(p.rect, w.rect())
+                    if !r.near(w.rect(), 1.0) { hyprblood.mac.Mac.place(p.win, r.x, r.y, r.w, r.h, false) }
+                }
+            }
+        }
+    }
+    if moved || app.keep { hyprblood.mac.Mac.settle_after(300) }
+    let win = app.world.focused()
+    if win != app.asked {
+        if win == 0 { hyprblood.mac.Mac.focus_none() } else { hyprblood.mac.Mac.focus(win) }
+        app.asked = win
+    }
+    let w = hyprblood.mac.Window {}
+    if app.dragging { return }
+    if win != 0 && !app.world.is_whole() && hyprblood.mac.Mac.frame(win, mut w) {
+        hyprblood.mac.Mac.border(w.x, w.y, w.w, w.h, app.config.border, app.config.rounding, app.config.color_a, app.config.color_b)
+    } else {
+        hyprblood.mac.Mac.border(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+    }
+    if app.config.menu_bar { hyprblood.mac.Mac.status(app.world.status()) }
+}
+
+/// Looks for windows on screen that stayed larger than their tile. Two looks have to agree, since
+/// some apps take a moment to follow; returns whether a second one is due.
+priv fn App.learn(mut app: App) -> bool needs { hyprblood.mac.Mac } {
+    if app.dragging { return false }
+    let again = false
+    for p in app.world.places() {
+        let w = hyprblood.mac.Window {}
+        if !p.shown || app.world.is_float(p.win) || !hyprblood.mac.Mac.frame(p.win, mut w) { continue }
+        if app.guessed.contains(p.win) { app.world.unlearn(p.win, w.rect()) }
+        let least = hyprblood.geom.Rect {
+            w: if w.w > p.rect.w + SLACK { w.w } else { 0.0 },
+            h: if w.h > p.rect.h + SLACK { w.h } else { 0.0 },
+        }
+        if least == (hyprblood.geom.Rect {}) {
+            let _ = app.tight.remove(p.win)
+        } else if app.tight.lookup(p.win) == Option.Some(least) {
+            app.guessed.retain { g => g != p.win }
+            if app.world.learn(p.win, least) {
+                app.size_changed(p.win)
+                app.keep = true
+            }
+        } else {
+            app.tight.insert(p.win, least)
+            again = true
+        }
+    }
+    again
+}
+
+/// Keeps what is known of a window's least size for the next windows of its app.
+priv fn App.size_changed(mut app: App, win: u32) {
+    let .Some(name) = app.names.lookup(win) else { return }
+    if app.world.mins.lookup(win) is .Some(least) { app.sizes.insert(name, least) }
+}
+
+/// The file that holds the arrangement between two runs.
+priv fn memory_path() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HYPRBLOOD_STATE") is .Some(p) { return p.clone() }
+    std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Application Support/hyprblood/layout")
+}
+
+/// The file that says the tutorial was seen or skipped.
+priv fn toured_path() -> str needs { std.sys.Env } { std.path.join(std.path.parent(memory_path()) ?? ".", "toured") }
+
+priv fn note_toured() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let path = toured_path()
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, [])?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("can't write $path, so the tutorial will show again"),
+    }
+}
+
+/// Shows the tutorial from its first card, at the bottom of the focused display.
+priv fn App.start_tour(mut app: App) needs { hyprblood.mac.Mac } {
+    if app.world.monitors.len() == 0 { return }
+    let shown: Vec<u64> = []
+    for m in app.world.monitors { shown.push(m.shows) }
+    app.tour = hyprblood.tour.start(app.config, shown)
+    let a = app.world.monitors[app.world.at].area
+    app.tour_x = a.mid_x()
+    app.tour_y = a.bottom() - 40.0
+    app.show_card()
+}
+
+priv fn App.show_card(app: App) needs { hyprblood.mac.Mac } { hyprblood.mac.Mac.card(app.tour.text(), app.tour_x, app.tour_y) }
+
+/// Reads the arrangement of the last run. Without a sound file, windows are placed as if new.
+priv fn App.remember(mut app: App) needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let path = memory_path()
+    if !(std.sys.Fs.exists(path) ?? false) { return }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let .Some(m) = hyprblood.memory.read(text) else {
+        std.sys.Stdio.eprintln("can't use the saved layout in $path; starting without it")
+        return
+    }
+    app.sizes = m.sizes.clone()
+    app.memory = m
+    app.memory.fit(app.world.monitors)
+    app.claims_until = hyprblood.mac.Mac.now_ms() + CLAIMS_MS
+}
+
+/// Saves once things are quiet. While windows of the last run may still open, that waits, since
+/// saving now would forget their places.
+priv fn App.save_when_ready(mut app: App) needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !app.keep { return }
+    let now = hyprblood.mac.Mac.now_ms()
+    if app.memory.seats.len() > 0 && now < app.claims_until {
+        hyprblood.mac.Mac.settle_after((app.claims_until - now).to_u32() + 1)
+        return
+    }
+    app.save()
+}
+
+priv fn App.save(mut app: App) needs { hyprblood.mac.Mac, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    app.keep = false
+    let names: Vec<hyprblood.memory.Name> = []
+    for win in app.world.all() { names.push(name_of(win)) }
+    let text = hyprblood.memory.write(app.world, names, app.sizes)
+    let path = memory_path()
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("can't save the layout to $path"),
+    }
+}
+
+/// Waits for the hyprblood with this process id to end, then cleans up after it. One that ends well
+/// stops its guard first, so getting past the wait means a crash.
+pub fn guard(pid: u32) -> u8 needs { hyprblood.mac.Mac, std.sys.Stdio } {
+    hyprblood.mac.Mac.wait_exit(pid)
+    // If another hyprblood runs already, the windows and the key are its own again.
+    if !hyprblood.mac.Mac.alone() { return 0 }
+    std.sys.Stdio.eprintln("hyprblood ended without cleaning up; bringing windows and Caps Lock back")
+    rescue()
+}
+
+/// Brings every window that is off screen back, and gives Caps Lock back. For after a `kill -9`.
+pub fn rescue() -> u8 needs { hyprblood.mac.Mac, std.sys.Stdio } {
+    hyprblood.mac.Mac.app()
+    let _ = hyprblood.mac.Mac.caps(false)
+    if !hyprblood.mac.Mac.trusted(false) {
+        std.sys.Stdio.eprintln("Caps Lock is back. To move windows too, this program needs Accessibility.")
+        return 1
+    }
+    let app = App.new()
+    app.displays()
+    hyprblood.mac.Mac.watch(false)
+    let n = hyprblood.mac.Mac.sync(false)
+    for i in 0..n {
+        let w = hyprblood.mac.Window {}
+        hyprblood.mac.Mac.window(i, mut w)
+        if !app.world.on_screen(w.rect()) {
+            let r = app.world.centered(w.rect())
+            hyprblood.mac.Mac.place(w.id, r.x, r.y, r.w, r.h, false)
+        }
+    }
+    0
+}

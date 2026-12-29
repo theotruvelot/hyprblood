@@ -1,0 +1,209 @@
+/// Undo, redo, and the saved arrangement.
+namespace hyprblood.memory_tests
+
+priv fn r(x: f64, y: f64, w: f64, h: f64) -> hyprblood.geom.Rect { hyprblood.geom.Rect { x, y, w, h } }
+
+priv fn screens(a: u32, b: u32) -> Vec<hyprblood.world.Monitor> {
+    [
+        hyprblood.world.Monitor { id: a, full: r(0.0, 0.0, 3000.0, 1700.0), area: r(0.0, 30.0, 3000.0, 1670.0) },
+        hyprblood.world.Monitor { id: b, full: r(3000.0, 100.0, 1500.0, 980.0), area: r(3000.0, 130.0, 1500.0, 950.0) },
+    ]
+}
+
+/// Windows 1 to 5 on workspace 1, 6 and 7 on 2, and a floating 8 on the hidden 4.
+priv fn desk() -> hyprblood.world.World {
+    let w = hyprblood.world.World.new()
+    w.set_monitors(screens(11, 22))
+    for i in 1..6u32 { w.add(i, r(0.0, 0.0, 10.0, 10.0), false, 1) }
+    w.add(6, r(0.0, 0.0, 10.0, 10.0), false, 2)
+    w.add(7, r(0.0, 0.0, 10.0, 10.0), false, 2)
+    w.add(8, r(50.5, 60.0, 700.0, 500.0), true, 4)
+    w.focus(2)
+    w
+}
+
+priv fn name(win: u32, app: str, title: str) -> hyprblood.memory.Name { hyprblood.memory.Name { win, app: app.clone(), title: hyprblood.memory.hash(title) } }
+
+priv fn names(from: u32) -> Vec<hyprblood.memory.Name> {
+    let out: Vec<hyprblood.memory.Name> = []
+    for i in 1..9u32 { out.push(name(i + from, if i < 4 { "com.browser" } else { "My App $i" }, "page $i")) }
+    out
+}
+
+test "undo takes back a move, a send and a float, and redo does them again" {
+    let w = desk()
+    let h = hyprblood.history.History.new()
+    let start = w.places()
+    let before = w.clone()
+    w.move_window(.Right)
+    assert h.note(before, w, 0, 100)
+    before = w.clone()
+    w.send(2, 6, true)
+    assert h.note(before, w, 0, 200)
+    before = w.clone()
+    w.toggle_float()
+    assert h.note(before, w, 0, 300)
+    let end = w.places()
+    for _ in 0..3u64 { assert h.undo(mut w) }
+    assert w.places() == start && w.focused() == 2 && w.current() == 1
+    assert !h.undo(mut w)
+    for _ in 0..3u64 { assert h.redo(mut w) }
+    assert w.places() == end && !h.redo(mut w)
+}
+
+test "what moves nothing isn't recorded, and a held resize undoes at once" {
+    let w = desk()
+    let h = hyprblood.history.History.new()
+    let start = w.places()
+    let same = w.clone()
+    assert !h.note(same, w, 0, 0)
+    for i in 0..10u64 {
+        let before = w.clone()
+        w.resize(20.0, 0.0)
+        assert h.note(before, w, 2, 1000 + i * 100)
+    }
+    assert h.undo(mut w)
+    assert w.places() == start && !h.undo(mut w)
+}
+
+test "undo keeps windows that opened since, and forgets those that closed" {
+    let w = desk()
+    let h = hyprblood.history.History.new()
+    let before = w.clone()
+    w.send(2, 6, false)
+    assert h.note(before, w, 0, 0)
+    w.remove(3)
+    w.add(9, r(0.0, 0.0, 10.0, 10.0), false, 2)
+    w.add(10, r(5.0, 5.0, 300.0, 300.0), true, 7)
+    assert h.undo(mut w)
+    assert w.where_is(2) == Option.Some(1u64) && !w.has(3)
+    assert w.where_is(9) == Option.Some(2u64) && w.where_is(10) == Option.Some(7u64) && w.is_float(10)
+    assert w.places().len() == 9
+}
+
+test "a saved arrangement comes back, even with other window numbers" {
+    let w = desk()
+    w.resize(100.0, 0.0)
+    w.toggle_split()
+    let sizes: Map<str, hyprblood.geom.Rect> = Map.new()
+    sizes.insert("My App 5", r(0.0, 0.0, 800.5, 500.0))
+    let _ = w.learn(5, r(0.0, 0.0, 700.0, 0.0))
+    let text = hyprblood.memory.write(w, names(0), sizes)
+    assert !text.contains("page")
+    let .Some(m) = hyprblood.memory.read(text) else { fail std.NotFound {} }
+    m.fit(screens(11, 22))
+    assert (m.sizes.lookup("My App 5") ?? r(0.0, 0.0, 0.0, 0.0)) == r(0.0, 0.0, 800.5, 500.0)
+    let now = hyprblood.world.World.new()
+    now.set_monitors(screens(11, 22))
+    // The last window comes first, so only the titles can tell the browser's three apart.
+    let again = names(100)
+    for k in 0..8u64 {
+        let n = again[7 - k]
+        assert !m.claim(n, .Number)
+        assert m.claim(n, .Title)
+        now.add(n.win, r(0.0, 0.0, 10.0, 10.0), false, 1)
+    }
+    assert m.world.mins.lookup(105) == Option.Some(r(0.0, 0.0, 700.0, 0.0))
+    now.mins = m.world.mins.clone()
+    now.recall(m.world, true)
+    let a = w.places()
+    let b = now.places()
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert b[i].win == a[i].win + 100 && b[i].rect == a[i].rect && b[i].shown == a[i].shown }
+    assert now.focused() == 102
+}
+
+test "capitals from an earlier version read the same" {
+    let text = hyprblood.memory.write(desk(), names(0), Map.new())
+    let old = std.text.join(text.split(" a0."), " A0.")
+    assert old != text
+    let .Some(m) = hyprblood.memory.read(old) else { fail std.NotFound {} }
+    let .Some(n) = hyprblood.memory.read(text) else { fail std.NotFound {} }
+    assert m.world.spaces.len() == n.world.spaces.len()
+}
+
+test "a window that opens late takes its place without moving the view" {
+    let text = hyprblood.memory.write(desk(), names(0), Map.new())
+    let .Some(m) = hyprblood.memory.read(text) else { fail std.NotFound {} }
+    m.fit(screens(11, 22))
+    let w = hyprblood.world.World.new()
+    w.set_monitors(screens(11, 22))
+    w.go(3)
+    for k in [1u32, 8, 6] {
+        assert m.claim(name(k + 100, if k < 4 { "com.browser" } else { "My App $k" }, "another page"), .App)
+        let .Some(n) = m.world.where_is(k + 100) else { fail std.NotFound {} }
+        w.open(n, m.world.home(n))
+        w.add(k + 100, r(0.0, 0.0, 10.0, 10.0), m.world.is_float(k + 100), n)
+        w.recall(m.world, false)
+        assert w.current() == 3 && w.focused() == 0
+    }
+    assert !m.claim(name(200, "com.stranger", ""), .App)
+    assert w.where_is(101) == Option.Some(1u64) && w.where_is(106) == Option.Some(2u64) && w.where_is(108) == Option.Some(4u64)
+    assert w.is_visible(106) && !w.is_visible(101)
+    w.go(1)
+    assert w.at == 0
+}
+
+test "displays that got new numbers keep their workspaces" {
+    let text = hyprblood.memory.write(desk(), names(0), Map.new())
+    let .Some(m) = hyprblood.memory.read(text) else { fail std.NotFound {} }
+    m.fit(screens(11, 77))
+    assert m.world.monitors[1].id == 77 && m.world.monitors[1].shows == 2 && m.world.home(2) == 77
+}
+
+/// A damaged file never crashes hyprblood, and never gives a world with a window lost or doubled.
+test "damaged files are refused or sound" (seed: u64, mut random: std.Tape) {
+    let text = hyprblood.memory.write(desk(), names(0), Map.new())
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.clone()) }
+    for _ in 0..(random.pick(3) + 1) {
+        let i = random.pick(lines.len())
+        match random.pick(4) {
+            0 => { let _ = lines.remove(i)? },
+            1 => lines.push(lines[i].clone()),
+            2 => lines[i] = lines[random.pick(lines.len())].clone(),
+            _ => {
+                let words: Vec<str> = []
+                for x in lines[i].split(" ") { words.push(x.clone()) }
+                let odd = ["", "0", "7", "99999999999999999999", "-3", "a0.5", "s", "NaN", "é", "4294967295"]
+                words[random.pick(words.len())] = odd[random.pick(odd.len())].clone()
+                lines[i] = std.text.join(words, " ")
+            },
+        }
+        if lines.len() == 0 { return }
+    }
+    let .Some(m) = hyprblood.memory.read(std.text.join(lines, "\n")) else { return }
+    m.fit(screens(11, 22))
+    let w = hyprblood.world.World.new()
+    w.set_monitors(screens(11, 22))
+    for i in 1..9u32 { w.add(i, r(0.0, 0.0, 10.0, 10.0), false, 1) }
+    for n in names(0) { let _ = m.claim(n, .App) }
+    w.recall(m.world, true)
+    let ps = w.places()
+    assert ps.len() == 8
+    for a in 0..ps.len() { for b in (a + 1)..ps.len() { assert ps[a].win != ps[b].win } }
+    assert w.monitors[0].shows != w.monitors[1].shows
+}
+
+/// Undoing everything after any keys brings back the first arrangement, and no window is lost.
+test "undo goes all the way back" (seed: u64, mut random: std.Tape) {
+    let w = desk()
+    let h = hyprblood.history.History.new()
+    let start = w.places()
+    let dirs = [hyprblood.geom.Dir.Left, hyprblood.geom.Dir.Right, hyprblood.geom.Dir.Up, hyprblood.geom.Dir.Down]
+    for i in 0..20u64 {
+        let before = w.clone()
+        match random.pick(6) {
+            0 => w.move_window(dirs[random.pick(4)]),
+            1 => w.resize(60.0, 0.0 - 60.0),
+            2 => w.send(w.focused(), random.pick(11), random.pick(2) == 0),
+            3 => w.toggle_float(),
+            4 => w.toggle_split(),
+            _ => w.toggle_full(.Max),
+        }
+        let _ = h.note(before, w, 0, i)
+        assert w.places().len() == 8
+    }
+    while h.undo(mut w) { assert w.places().len() == 8 }
+    assert w.places() == start
+}

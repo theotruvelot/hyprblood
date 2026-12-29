@@ -1,0 +1,107 @@
+/// The tutorial of the first run: one card per thing to try, which turns when the user does it. The
+/// keys on the cards come from the settings, so they stay right when someone changes them.
+namespace hyprblood.tour
+
+@derive(Copy, Eq)
+pub enum Try { Focus, Move, Undo, Go, Back }
+
+pub struct Card { what: Try, title: str, body: str, keys: str }
+
+pub struct Tour {
+    cards: Vec<Card>
+    at: u64
+    on: bool
+    /// Keys of the help panel, for the last card.
+    help: str
+    double_tap: bool
+}
+
+pub fn Tour.new() -> Tour { Tour { cards: [], at: 0, on: false, help: "", double_tap: false } }
+
+/// Starts over. `shown` holds the workspaces on screen, so that the card about workspaces names one
+/// that isn't. What no key does gets no card.
+pub fn start(c: hyprblood.config.Config, shown: Vec<u64>) -> Tour {
+    let t = Tour.new()
+    t.on = true
+    t.help = keys(c, { a => a == .Help })
+    t.double_tap = c.caps_is_hypr && c.double_tap
+    t.offer(.Focus, "Change de fenêtre", "Maintiens la touche et utilise les flèches. La bordure de couleur montre la fenêtre active.", keys(c, { a => a is .Focus(_) }))
+    t.offer(.Move, "Déplace-la", "Ajoute Shift pour échanger la fenêtre avec sa voisine, ou l'envoyer sur l'autre écran.", keys(c, { a => a is .Move(_) }))
+    t.offer(.Undo, "Annule", "Un déplacement raté ? Tout revient comme avant.", keys(c, { a => a == .Undo }))
+    let away: u64 = 0
+    for b in c.binds {
+        if b.action is .Workspace(.Number(n)) { if !shown.contains(n) && (away == 0 || n < away) { away = n } }
+    }
+    let back = keys(c, { a => a == .Workspace(.Previous) })
+    t.offer(.Go, "Change de workspace", "Un workspace est un bureau de plus. Tes fenêtres vont quitter l'écran, mais elles t'attendent sur le leur.", keys(c, { a => a == .Workspace(.Number(away)) }))
+    if t.cards.len() > 0 && t.cards[t.cards.len() - 1].what == .Go {
+        t.offer(.Back, "Reviens", "Te voilà ailleurs. Retourne au workspace d'avant pour retrouver tes fenêtres.", back)
+    }
+    t
+}
+
+priv fn Tour.offer(mut t: Tour, what: Try, title: str, body: str, keys: str) {
+    if !keys.is_empty() { t.cards.push(Card { what, title: title.clone(), body: body.clone(), keys: keys.clone() }) }
+}
+
+/// The keys of the binds that `fits` picks, as `Caps Lock<tab>Shift<tab>← →`. Only those that share
+/// the first one's modifiers.
+priv fn keys(c: hyprblood.config.Config, fits: (hyprblood.config.Action) -> bool) -> str {
+    let mods: Option<u32> = .None
+    let names: Vec<str> = []
+    for b in c.binds {
+        if !fits(b.action) || (mods ?? b.mods) != b.mods { continue }
+        mods = .Some(b.mods)
+        names.push(key_name(b.key))
+    }
+    let .Some(m) = mods else { return "" }
+    let out: Vec<str> = []
+    if m & hyprblood.config.HYPR != 0 { out.push("Caps Lock") }
+    if m & hyprblood.config.CTRL != 0 { out.push("Ctrl") }
+    if m & hyprblood.config.ALT != 0 { out.push("Option") }
+    if m & hyprblood.config.CMD != 0 { out.push("Cmd") }
+    if m & hyprblood.config.SHIFT != 0 { out.push("Shift") }
+    out.push(std.text.join(names, "  "))
+    std.text.join(out, "\t")
+}
+
+priv fn key_name(key: str) -> str {
+    match key {
+        "left" => "←",
+        "right" => "→",
+        "up" => "↑",
+        "down" => "↓",
+        "return" => "Entrée",
+        "space" => "Espace",
+        "tab" => "Tab",
+        _ => key.upper(),
+    }
+}
+
+/// Turns the card if `a` is what it asks for. Returns whether it did.
+pub fn Tour.saw(mut t: Tour, a: hyprblood.config.Action) -> bool {
+    if !t.on || t.at >= t.cards.len() { return false }
+    let done = match t.cards[t.at].what {
+        .Focus => a is .Focus(_),
+        .Move => a is .Move(_),
+        .Undo => a == .Undo,
+        .Go => a is .Workspace(.Number(_)),
+        .Back => a is .Workspace(_),
+    }
+    if done { t.at += 1 }
+    done
+}
+
+/// The card on show, one part a line: title, text, keys, number, how many, button.
+pub fn Tour.text(t: Tour) -> str {
+    if !t.on { return "" }
+    let of = t.cards.len()
+    if t.at < of {
+        let c = t.cards[t.at]
+        return "${c.title}\n${c.body}\n${c.keys}\n${t.at}\n$of\nPasser le tutoriel"
+    }
+    let body = if t.help.is_empty() { "" } else { "Ces touches montrent tous les raccourcis. " }
+    if t.double_tap { body.push("Pour le vrai verrouillage des majuscules, appuie deux fois vite sur Caps Lock. ") }
+    body.push("Le tutoriel reste dans le menu de hyprblood, en haut de l'écran.")
+    "C'est parti !\n$body\n${t.help}\n$of\n$of\nTerminer"
+}

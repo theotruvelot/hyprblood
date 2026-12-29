@@ -1,0 +1,63 @@
+/// Undo and redo for the arrangement of windows. Each step is a copy of the world from before a
+/// change, so undoing never needs to know what the change was.
+namespace hyprblood.history
+
+const MOST: u64 = 50
+/// Resizes of one window this close together undo as one, as when the key is held.
+const TOGETHER_MS: u64 = 1000
+
+pub struct History {
+    past: Vec<hyprblood.world.World>
+    future: Vec<hyprblood.world.World>
+    /// The window that was resized last, and when; 0 when the last step was something else.
+    resized: u32
+    at_ms: u64
+}
+
+pub fn History.new() -> History { History { past: [], future: [], resized: 0, at_ms: 0 } }
+
+/// Records that `before` became `now`, if anything moved. `resized` is the window for a resize.
+/// Returns whether something moved.
+pub fn History.note(mut h: History, before: hyprblood.world.World, now: hyprblood.world.World, resized: u32, ms: u64) -> bool {
+    let a = before.clone()
+    let b = now.clone()
+    if a.places() == b.places() { return false }
+    let same = resized != 0 && h.resized == resized && ms < h.at_ms + TOGETHER_MS && h.past.len() > 0
+    h.resized = resized
+    h.at_ms = ms
+    h.future.clear()
+    if same { return true }
+    h.past.push(a)
+    if h.past.len() > MOST { let _ = h.past.remove(0) catch { NotFound { .. } => return true } }
+    true
+}
+
+/// Puts the windows back where they were before the last change. Returns whether there was one.
+pub fn History.undo(mut h: History, mut w: hyprblood.world.World) -> bool {
+    let old = h.past.pop() catch { std.NotFound { .. } => return false }
+    h.future.push(w.clone())
+    h.resized = 0
+    w.recall(old, true)
+    true
+}
+
+/// Does again what `undo` took back.
+pub fn History.redo(mut h: History, mut w: hyprblood.world.World) -> bool {
+    let new = h.future.pop() catch { std.NotFound { .. } => return false }
+    h.past.push(w.clone())
+    h.resized = 0
+    w.recall(new, true)
+    true
+}
+
+/// Follows a window that changes its number.
+pub fn History.replace(mut h: History, old: u32, new: u32) {
+    for w in mut h.past { w.replace(old, new) }
+    for w in mut h.future { w.replace(old, new) }
+}
+
+pub fn History.clear(mut h: History) {
+    h.past.clear()
+    h.future.clear()
+    h.resized = 0
+}

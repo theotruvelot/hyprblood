@@ -1,0 +1,725 @@
+/// Which window is where: monitors, workspaces, focus. Nothing here touches the screen, so every
+/// rule can be tested; `places` says where each window should be, and `app.blood` puts it there.
+namespace hyprblood.world
+
+/// The scratchpad's workspace number. It shows above whichever workspace is on screen.
+pub const SPECIAL: u64 = 0
+pub const LAST_SPACE: u64 = 10
+
+@derive(Copy, Eq, Show)
+pub struct Monitor {
+    id: u32
+    full: hyprblood.geom.Rect
+    /// `full` without the menu bar and the Dock.
+    area: hyprblood.geom.Rect
+    /// The workspace on screen here.
+    shows: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Full {
+    No
+    /// Fills the workspace, and keeps the outer gap.
+    Max
+    /// Fills the whole area.
+    Whole
+}
+
+pub struct Space {
+    n: u64
+    /// The display this workspace belongs to. It may be unplugged.
+    monitor: u32
+    tree: hyprblood.tree.Tree
+    floats: Vec<hyprblood.geom.Placed>
+    /// Windows by last use, the focused one last.
+    recent: Vec<u32>
+    full: Full
+}
+
+pub fn Space.focus(s: Space) -> u32 {
+    if s.recent.len() == 0 { 0 } else { s.recent[s.recent.len() - 1] }
+}
+
+pub fn Space.is_empty(s: Space) -> bool { s.recent.len() == 0 }
+
+pub struct World {
+    monitors: Vec<Monitor>
+    spaces: Vec<Space>
+    /// Index of the focused monitor.
+    at: u64
+    special: bool
+    previous: u64
+    /// Points around each tile, so two neighbours are twice this apart.
+    gap_in: f64
+    gap_out: f64
+    /// The smallest tile a new window should make, as a width and a height.
+    least: hyprblood.geom.Rect
+    /// The least width and height of the windows that refused a smaller tile.
+    mins: Map<u32, hyprblood.geom.Rect>
+}
+
+/// Where a window should be.
+@derive(Copy, Eq, Show)
+pub struct Place { win: u32, rect: hyprblood.geom.Rect, shown: bool }
+
+/// A workspace named by a key binding.
+@derive(Copy, Eq, Show)
+pub enum Target {
+    Number(u64)
+    /// This many workspaces further.
+    Step(i64)
+    /// This many further, counting only workspaces that exist.
+    Existing(i64)
+    Previous
+    Special
+}
+
+pub fn World.new() -> World {
+    World { monitors: [], spaces: [], at: 0, special: false, previous: 1, gap_in: 5.0, gap_out: 10.0, least: hyprblood.geom.Rect { w: 600.0, h: 400.0 }, mins: Map.new() }
+}
+
+priv fn World.find(w: World, n: u64) -> Option<u64> {
+    for i in 0..w.spaces.len() { if w.spaces[i].n == n { return .Some(i) } }
+    .None
+}
+
+priv fn World.monitor_index(w: World, id: u32) -> u64 {
+    for i in 0..w.monitors.len() { if w.monitors[i].id == id { return i } }
+    0
+}
+
+/// The index of workspace `n`, made on the focused monitor when it doesn't exist.
+priv fn World.space(mut w: World, n: u64) -> u64 {
+    if w.find(n) is .Some(i) { return i }
+    let monitor = w.monitors[w.at].id
+    w.spaces.push(Space { n, monitor, tree: hyprblood.tree.Tree.new(), floats: [], recent: [], full: .No })
+    w.spaces.len() - 1
+}
+
+/// Makes workspace `n` on display `monitor`, unless it exists.
+pub fn World.open(mut w: World, n: u64, monitor: u32) {
+    if w.find(n).is_some() || w.monitors.len() == 0 { return }
+    let i = w.space(n)
+    w.spaces[i].monitor = monitor
+}
+
+/// The display workspace `n` belongs to.
+pub fn World.home(w: World, n: u64) -> u32 {
+    let .Some(i) = w.find(n) else { return w.monitors[w.at].id }
+    w.spaces[i].monitor
+}
+
+priv fn World.ask(w: World, win: u32) -> hyprblood.tree.Ask {
+    hyprblood.tree.Ask { gap: w.gap_in * 2.0, least: w.least, own: w.mins.lookup(win) ?? hyprblood.geom.Rect {} }
+}
+
+/// The monitor that shows workspace `n`.
+priv fn World.shown_on(w: World, n: u64) -> Option<u64> {
+    if n == SPECIAL { return if w.special { Option.Some(w.at) } else { Option<u64>.None } }
+    for i in 0..w.monitors.len() { if w.monitors[i].shows == n { return .Some(i) } }
+    .None
+}
+
+/// The number of the workspace that has the keyboard.
+pub fn World.current(w: World) -> u64 {
+    if w.special || w.monitors.len() == 0 { SPECIAL } else { w.monitors[w.at].shows }
+}
+
+pub fn World.focused(w: World) -> u32 {
+    let .Some(i) = w.find(w.current()) else { return 0 }
+    w.spaces[i].focus()
+}
+
+priv fn World.space_of(w: World, win: u32) -> Option<u64> {
+    if win == 0 { return .None }
+    for i in 0..w.spaces.len() { if w.spaces[i].recent.contains(win) { return .Some(i) } }
+    .None
+}
+
+pub fn World.has(w: World, win: u32) -> bool { w.space_of(win).is_some() }
+
+/// The number of the workspace that holds `win`.
+pub fn World.where_is(w: World, win: u32) -> Option<u64> {
+    let .Some(i) = w.space_of(win) else { return .None }
+    .Some(w.spaces[i].n)
+}
+
+pub fn World.is_float(w: World, win: u32) -> bool {
+    let .Some(i) = w.space_of(win) else { return false }
+    !w.spaces[i].tree.has(win)
+}
+
+pub fn World.is_visible(w: World, win: u32) -> bool {
+    let .Some(n) = w.where_is(win) else { return false }
+    w.shown_on(n).is_some()
+}
+
+/// Forgets empty workspaces that aren't on screen.
+priv fn World.prune(mut w: World) {
+    let keep: Vec<u64> = [SPECIAL]
+    for m in w.monitors { keep.push(m.shows) }
+    w.spaces.retain { s => !s.is_empty() || keep.contains(s.n) }
+}
+
+/// Takes the displays now plugged in. A workspace returns to its display when that comes back.
+pub fn World.set_monitors(mut w: World, now: [Monitor]) {
+    if now.len() == 0 { return }
+    let focused = if w.monitors.len() == 0 { 0 } else { w.monitors[w.at].id }
+    let next: Vec<Monitor> = []
+    let used: Vec<u64> = []
+    for m in now {
+        for old in w.monitors {
+            if old.id == m.id { used.push(old.shows) }
+        }
+    }
+    for m in now {
+        let shows: u64 = 0
+        for old in w.monitors { if old.id == m.id { shows = old.shows } }
+        if shows == 0 {
+            for s in w.spaces {
+                if shows == 0 && s.monitor == m.id && s.n != SPECIAL && !used.contains(s.n) { shows = s.n }
+            }
+        }
+        if shows == 0 {
+            shows = 1
+            while used.contains(shows) || (w.find(shows).is_some() && now.len() < LAST_SPACE && w.monitors.len() > 0) { shows += 1 }
+        }
+        if !used.contains(shows) { used.push(shows) }
+        next.push(Monitor { shows, ..m })
+    }
+    w.monitors = next
+    w.at = w.monitor_index(focused)
+    let here = w.at
+    for i in 0..w.monitors.len() {
+        w.at = i
+        let _ = w.space(w.monitors[i].shows)
+    }
+    w.at = here
+    w.prune()
+}
+
+/// The workspace on the display that holds the middle of `rect`.
+pub fn World.under(w: World, rect: hyprblood.geom.Rect) -> u64 {
+    w.monitors[w.monitor_at(rect.mid_x(), rect.mid_y())].shows
+}
+
+priv fn World.monitor_at(w: World, x: f64, y: f64) -> u64 {
+    for i in 0..w.monitors.len() { if w.monitors[i].full.contains(x, y) { return i } }
+    w.at
+}
+
+/// Adds a window to workspace `n` and gives it that workspace's focus.
+pub fn World.add(mut w: World, win: u32, rect: hyprblood.geom.Rect, float: bool, n: u64) {
+    if win == 0 || w.has(win) || w.monitors.len() == 0 { return }
+    let i = w.space(n)
+    if float {
+        w.spaces[i].floats.push(hyprblood.geom.Placed { win, rect })
+    } else {
+        let _ = w.places()
+        let near = w.spaces[i].tree.spot(w.spaces[i].focus(), w.ask(win))
+        w.spaces[i].tree.insert(win, near)
+    }
+    w.spaces[i].recent.push(win)
+}
+
+/// Workspace `n` if a tile for `win` fits there, else one on the same display where it does. Taking in
+/// a full desktop at the start would otherwise cut it into slivers.
+pub fn World.roomy(mut w: World, win: u32, n: u64) -> u64 {
+    if w.monitors.len() == 0 { return n }
+    let _ = w.places()
+    let ask = w.ask(win)
+    let .Some(i) = w.find(n) else { return n }
+    let monitor = w.spaces[i].monitor
+    if w.spaces[i].tree.has_room(ask) { return n }
+    for s in w.spaces {
+        if s.monitor == monitor && s.n != SPECIAL && s.tree.has_room(ask) { return s.n }
+    }
+    for k in 1..=LAST_SPACE {
+        if w.find(k).is_none() {
+            w.open(k, monitor)
+            return k
+        }
+    }
+    n
+}
+
+/// Takes note that `win` won't get smaller than `size`; zero says nothing about that side. Returns
+/// whether that was news.
+pub fn World.learn(mut w: World, win: u32, size: hyprblood.geom.Rect) -> bool {
+    let old = w.mins.lookup(win) ?? hyprblood.geom.Rect {}
+    let new = hyprblood.geom.Rect { w: std.num.max(old.w, size.w), h: std.num.max(old.h, size.h) }
+    if new == old { return false }
+    w.mins.insert(win, new)
+    true
+}
+
+/// Corrects a least size that was only a guess, now that `win` is seen at `size`.
+pub fn World.unlearn(mut w: World, win: u32, size: hyprblood.geom.Rect) {
+    let .Some(old) = w.mins.lookup(win) else { return }
+    w.mins.insert(win, hyprblood.geom.Rect { w: std.num.min(old.w, size.w), h: std.num.min(old.h, size.h) })
+}
+
+/// Takes the arrangement of `past`, an earlier copy of this world, for the windows there are now.
+/// Those that `past` doesn't have stay on their workspace. With `view`, the workspaces on screen
+/// and the focus come from `past` too.
+pub fn World.recall(mut w: World, past: World, view: bool) {
+    if w.monitors.len() == 0 { return }
+    let next = past.clone()
+    for win in next.all() { if !w.has(win) { next.remove(win) } }
+    next.gap_in = w.gap_in
+    next.gap_out = w.gap_out
+    next.least = w.least
+    next.mins = w.mins.clone()
+    next.set_monitors(w.monitors)
+    if !view {
+        for i in 0..w.monitors.len() {
+            let m = w.monitors[i]
+            next.monitors[i].shows = m.shows
+            next.open(m.shows, m.id)
+            if next.find(m.shows) is .Some(k) { next.spaces[k].monitor = m.id }
+        }
+        next.at = w.at
+        next.special = w.special
+        next.previous = w.previous
+    }
+    let front = if view { next.focused() } else { 0 }
+    for s in w.spaces {
+        for win in s.recent {
+            if next.has(win) { continue }
+            next.open(s.n, s.monitor)
+            next.add(win, w.float_rect(win) ?? hyprblood.geom.Rect {}, w.is_float(win), s.n)
+        }
+    }
+    if front != 0 { next.focus(front) }
+    if !view {
+        for win in w.all() {
+            let .Some(i) = next.space_of(win) else { continue }
+            next.spaces[i].recent.retain { r => r != win }
+            next.spaces[i].recent.push(win)
+        }
+        let empty = match next.find(SPECIAL) { .Some(i) => next.spaces[i].is_empty(), .None => true }
+        if empty { next.special = false }
+    }
+    next.prune()
+    w.monitors = next.monitors.clone()
+    w.spaces = next.spaces.clone()
+    w.at = next.at
+    w.special = next.special
+    w.previous = next.previous
+}
+
+/// Moves a window that is larger than its tile back inside the display: some apps refuse to shrink.
+pub fn World.kept_in(w: World, tile: hyprblood.geom.Rect, now: hyprblood.geom.Rect) -> hyprblood.geom.Rect {
+    let a = w.monitors[w.monitor_at(tile.mid_x(), tile.mid_y())].area
+    let x = std.num.max(a.x, std.num.min(now.x, a.right() - now.w))
+    let y = std.num.max(a.y, std.num.min(now.y, a.bottom() - now.h))
+    hyprblood.geom.Rect { x, y, ..now }
+}
+
+/// Forgets a window. The one used before it gets the focus.
+pub fn World.remove(mut w: World, win: u32) {
+    let .Some(i) = w.space_of(win) else { return }
+    w.spaces[i].tree.remove(win)
+    w.spaces[i].floats.retain { f => f.win != win }
+    w.spaces[i].recent.retain { r => r != win }
+    if w.spaces[i].recent.len() == 0 {
+        w.spaces[i].full = .No
+        if w.spaces[i].n == SPECIAL { w.special = false }
+    }
+    w.prune()
+}
+
+/// Puts `new` where `old` was, for a window that changes its number, such as a native tab.
+pub fn World.replace(mut w: World, old: u32, new: u32) {
+    if new == 0 || w.has(new) { return }
+    let .Some(i) = w.space_of(old) else { return }
+    w.spaces[i].tree.replace(old, new)
+    if w.mins.lookup(old) is .Some(m) { w.mins.insert(new, m) }
+    for f in mut w.spaces[i].floats { if f.win == old { f.win = new } }
+    for k in 0..w.spaces[i].recent.len() { if w.spaces[i].recent[k] == old { w.spaces[i].recent[k] = new } }
+}
+
+/// Every window, on screen or not.
+pub fn World.all(w: World) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in w.spaces { for r in s.recent { out.push(r) } }
+    out
+}
+
+/// Whether the focused window covers the whole display.
+pub fn World.is_whole(w: World) -> bool {
+    let .Some(i) = w.find(w.current()) else { return false }
+    w.spaces[i].full == .Whole
+}
+
+/// Whether the middle of `rect` is on a display.
+pub fn World.on_screen(w: World, rect: hyprblood.geom.Rect) -> bool {
+    for m in w.monitors { if m.full.contains(rect.mid_x(), rect.mid_y()) { return true } }
+    false
+}
+
+/// `rect` in the middle of the focused display, cut to fit.
+pub fn World.centered(w: World, rect: hyprblood.geom.Rect) -> hyprblood.geom.Rect {
+    let a = w.monitors[w.at].area
+    let width = std.num.min(rect.w, a.w)
+    let height = std.num.min(rect.h, a.h)
+    hyprblood.geom.Rect { x: a.mid_x() - width / 2.0, y: a.mid_y() - height / 2.0, w: width, h: height }
+}
+
+/// Gives `win` the focus, and shows its workspace.
+pub fn World.focus(mut w: World, win: u32) {
+    let .Some(n) = w.where_is(win) else { return }
+    if n == SPECIAL { w.special = true } else { w.go(n) }
+    let .Some(i) = w.find(n) else { return }
+    w.spaces[i].recent.retain { r => r != win }
+    w.spaces[i].recent.push(win)
+}
+
+/// Shows workspace `n` on its display and moves the focus there.
+pub fn World.go(mut w: World, n: u64) {
+    if n == SPECIAL || w.monitors.len() == 0 { return }
+    let was = w.monitors[w.at].shows
+    w.special = false
+    if w.shown_on(n) is .Some(m) {
+        w.at = m
+    } else {
+        let i = w.space(n)
+        w.at = w.monitor_index(w.spaces[i].monitor)
+        w.monitors[w.at].shows = n
+    }
+    if was != n { w.previous = was }
+    w.prune()
+}
+
+/// The workspace a binding means now, or `.None` when there's none.
+pub fn World.resolve(w: World, t: Target) -> Option<u64> {
+    let here = if w.monitors.len() == 0 { 1 } else { w.monitors[w.at].shows }
+    match t {
+        .Number(n) => .Some(n),
+        .Special => .Some(SPECIAL),
+        .Previous => .Some(w.previous),
+        .Step(by) => {
+            let last = LAST_SPACE.to_i64()
+            let zero = (here.to_i64() - 1 + by) % last
+            .Some((if zero < 0 { zero + last } else { zero } + 1).to_u64())
+        },
+        .Existing(by) => {
+            let all: Vec<u64> = []
+            for s in w.spaces { if s.n != SPECIAL { all.push(s.n) } }
+            all.sort()
+            let len = all.len().to_i64()
+            if len == 0 { return .None }
+            let at: i64 = 0
+            for i in 0..all.len() { if all[i] == here { at = i.to_i64() } }
+            let k = (at + by) % len
+            .Some(all[(if k < 0 { k + len } else { k }).to_u64()])
+        },
+    }
+}
+
+/// Shows or hides the scratchpad.
+pub fn World.toggle_special(mut w: World) {
+    if w.special {
+        w.special = false
+        return
+    }
+    let .Some(i) = w.find(SPECIAL) else { return }
+    if !w.spaces[i].is_empty() { w.special = true }
+}
+
+/// Moves `win` to workspace `n`, and goes there with it when `follow` is set.
+pub fn World.send(mut w: World, win: u32, n: u64, follow: bool) {
+    let .Some(from) = w.where_is(win) else { return }
+    if from == n { return }
+    let float = w.is_float(win)
+    let rect = w.float_rect(win) ?? hyprblood.geom.Rect {}
+    let special = w.special
+    w.remove(win)
+    w.add(win, rect, float, n)
+    if follow {
+        w.focus(win)
+    } else if n == SPECIAL {
+        w.special = special
+    }
+}
+
+priv fn World.float_rect(w: World, win: u32) -> Option<hyprblood.geom.Rect> {
+    for s in w.spaces { for f in s.floats { if f.win == win { return .Some(f.rect) } } }
+    .None
+}
+
+/// The windows on screen, with the rectangles they have.
+priv fn World.visible(mut w: World) -> Vec<hyprblood.geom.Placed> {
+    let out: Vec<hyprblood.geom.Placed> = []
+    for p in w.places() { if p.shown { out.push(hyprblood.geom.Placed { win: p.win, rect: p.rect }) } }
+    out
+}
+
+/// The tiles of the current workspace as the tree has them, even under a full window, but without
+/// those under others in a pile.
+priv fn World.tiles(mut w: World) -> Vec<hyprblood.geom.Placed> {
+    let _ = w.places()
+    let .Some(i) = w.find(w.current()) else { return [] }
+    let out = w.spaces[i].tree.placed()
+    out.retain { p => !w.spaces[i].tree.is_under(p.win) }
+    out
+}
+
+priv fn World.rect_of(mut w: World, win: u32) -> hyprblood.geom.Rect {
+    for t in w.tiles() { if t.win == win { return t.rect } }
+    w.float_rect(win) ?? w.monitors[w.at].area
+}
+
+/// The monitor next to the focused one.
+priv fn World.beside(w: World, dir: hyprblood.geom.Dir) -> Option<u64> {
+    let others: Vec<hyprblood.geom.Placed> = []
+    for i in 0..w.monitors.len() {
+        if i != w.at { others.push(hyprblood.geom.Placed { win: i.to_u32(), rect: w.monitors[i].full }) }
+    }
+    let .Some(i) = hyprblood.geom.nearest(w.monitors[w.at].full, dir, others) else { return .None }
+    .Some(i.to_u64())
+}
+
+pub fn World.move_focus(mut w: World, dir: hyprblood.geom.Dir) {
+    if w.monitors.len() == 0 { return }
+    let win = w.focused()
+    let from = w.rect_of(win)
+    let here: Vec<hyprblood.geom.Placed> = w.tiles()
+    let .Some(i) = w.find(w.current()) else { return }
+    for f in w.spaces[i].floats { here.push(f) }
+    here.retain { p => p.win != win }
+    if w.spaces[i].tree.flip(win, dir is .Left | .Up, dir is .Up | .Down) is .Some(next) {
+        w.focus(next)
+        return
+    }
+    if hyprblood.geom.nearest(from, dir, here) is .Some(next) {
+        w.focus(next)
+        return
+    }
+    if w.special { return }
+    let .Some(m) = w.beside(dir) else { return }
+    // Prefer the window that faces the one we leave.
+    let there: Vec<hyprblood.geom.Placed> = []
+    let shows = w.monitors[m].shows
+    for p in w.visible() { if w.where_is(p.win) == Option.Some(shows) { there.push(p) } }
+    w.at = m
+    if hyprblood.geom.nearest(from, dir, there) is .Some(next) { w.focus(next) }
+}
+
+/// Moves the focus to the next monitor in `dir`.
+pub fn World.focus_monitor(mut w: World, dir: hyprblood.geom.Dir) {
+    if w.monitors.len() == 0 { return }
+    let .Some(m) = w.beside(dir) else { return }
+    w.special = false
+    w.at = m
+}
+
+/// Swaps the focused tile with its neighbour, or sends it to the next monitor. A floating window
+/// moves by 50 points.
+pub fn World.move_window(mut w: World, dir: hyprblood.geom.Dir) {
+    let win = w.focused()
+    if win == 0 { return }
+    let .Some(i) = w.find(w.current()) else { return }
+    if w.is_float(win) {
+        for f in mut w.spaces[i].floats {
+            if f.win == win {
+                match dir {
+                    .Left => f.rect.x -= 50.0,
+                    .Right => f.rect.x += 50.0,
+                    .Up => f.rect.y -= 50.0,
+                    .Down => f.rect.y += 50.0,
+                }
+            }
+        }
+        return
+    }
+    let from = w.rect_of(win)
+    let others = w.tiles()
+    others.retain { p => p.win != win }
+    if hyprblood.geom.nearest(from, dir, others) is .Some(other) {
+        w.spaces[i].tree.swap(win, other)
+        return
+    }
+    if w.special { return }
+    let .Some(m) = w.beside(dir) else { return }
+    w.send(win, w.monitors[m].shows, true)
+}
+
+/// Moves the right and bottom edges of the focused window, or for a tile without a neighbour there,
+/// the left and top ones.
+pub fn World.resize(mut w: World, dx: f64, dy: f64) {
+    let win = w.focused()
+    let .Some(i) = w.space_of(win) else { return }
+    if w.is_float(win) {
+        for f in mut w.spaces[i].floats {
+            if f.win == win {
+                f.rect.w = std.num.max(f.rect.w + dx, 100.0)
+                f.rect.h = std.num.max(f.rect.h + dy, 100.0)
+            }
+        }
+        return
+    }
+    let _ = w.places()
+    if dx != 0.0 { let _ = w.spaces[i].tree.push(win, dx, false) }
+    if dy != 0.0 { let _ = w.spaces[i].tree.push(win, dy, true) }
+}
+
+/// Moves the focus through the windows of the workspace.
+pub fn World.cycle(mut w: World, back: bool) {
+    let .Some(i) = w.find(w.current()) else { return }
+    let all = w.spaces[i].tree.windows()
+    for f in w.spaces[i].floats { all.push(f.win) }
+    if all.len() < 2 { return }
+    let win = w.spaces[i].focus()
+    let at: u64 = 0
+    for k in 0..all.len() { if all[k] == win { at = k } }
+    let step = if back { all.len() - 1 } else { 1 }
+    w.focus(all[(at + step) % all.len()])
+}
+
+pub fn World.toggle_split(mut w: World) {
+    let win = w.focused()
+    let .Some(i) = w.space_of(win) else { return }
+    let _ = w.places()
+    w.spaces[i].tree.toggle_split(win)
+}
+
+pub fn World.toggle_full(mut w: World, kind: Full) {
+    let .Some(i) = w.find(w.current()) else { return }
+    if w.spaces[i].is_empty() { return }
+    w.spaces[i].full = if w.spaces[i].full == kind { Full.No } else { kind }
+}
+
+/// Lifts the focused window out of the tiles, centered, or puts it back among them.
+pub fn World.toggle_float(mut w: World) {
+    let win = w.focused()
+    let .Some(i) = w.space_of(win) else { return }
+    if w.is_float(win) {
+        w.spaces[i].floats.retain { f => f.win != win }
+        let near: u32 = 0
+        for r in w.spaces[i].recent { if r != win && w.spaces[i].tree.has(r) { near = r } }
+        w.spaces[i].tree.insert(win, near)
+        return
+    }
+    let a = w.monitors[w.at].area
+    let rect = hyprblood.geom.Rect { x: a.x + a.w * 0.2, y: a.y + a.h * 0.15, w: a.w * 0.6, h: a.h * 0.7 }
+    w.spaces[i].tree.remove(win)
+    w.spaces[i].floats.push(hyprblood.geom.Placed { win, rect })
+}
+
+/// Takes in what the mouse did to a window: a tile dropped on another swaps with it, a dragged
+/// edge moves the split behind it, and a floating window stays where it was left.
+pub fn World.dropped(mut w: World, win: u32, now: hyprblood.geom.Rect, x: f64, y: f64) {
+    let .Some(i) = w.space_of(win) else { return }
+    let to = w.monitors[w.monitor_at(x, y)].shows
+    if w.is_float(win) {
+        for f in mut w.spaces[i].floats { if f.win == win { f.rect = now } }
+        if w.spaces[i].n != SPECIAL && w.spaces[i].n != to { w.send(win, to, true) }
+        return
+    }
+    if w.spaces[i].full != .No { return }
+    let _ = w.places()
+    let was = hyprblood.geom.Rect {}
+    for p in w.spaces[i].tree.placed() { if p.win == win { was = p.rect } }
+    // One that refuses to be as small as its tile sticks out of it, also when nobody resized it.
+    if w.mins.lookup(win) is .Some(m) { was = w.kept_in(was, hyprblood.geom.Rect { w: std.num.max(was.w, m.w), h: std.num.max(was.h, m.h), ..was }) }
+    let dw = now.w - was.w
+    let dh = now.h - was.h
+    if hyprblood.geom.gap(dw, 0.0) > 4.0 || hyprblood.geom.gap(dh, 0.0) > 4.0 {
+        // The mouse made it smaller than what it seemed to accept, so that was wrong.
+        w.unlearn(win, now)
+        let left: hyprblood.tree.Half = if hyprblood.geom.gap(now.x, was.x) > 2.0 { .Second } else { .First }
+        let top: hyprblood.tree.Half = if hyprblood.geom.gap(now.y, was.y) > 2.0 { .Second } else { .First }
+        if hyprblood.geom.gap(dw, 0.0) > 4.0 { let _ = w.spaces[i].tree.grow(win, dw, false, left) }
+        if hyprblood.geom.gap(dh, 0.0) > 4.0 { let _ = w.spaces[i].tree.grow(win, dh, true, top) }
+        return
+    }
+    for p in w.spaces[i].tree.placed() {
+        if p.win != win && !w.spaces[i].tree.is_under(p.win) && p.rect.contains(x, y) {
+            w.spaces[i].tree.swap(win, p.win)
+            return
+        }
+    }
+    if w.spaces[i].n != SPECIAL && w.spaces[i].n != to { w.send(win, to, true) }
+}
+
+/// The window under a point, floating ones first.
+pub fn World.hit(mut w: World, x: f64, y: f64) -> u32 {
+    let tile: u32 = 0
+    for p in w.places() {
+        if p.shown && p.rect.contains(x, y) {
+            if w.is_float(p.win) || w.focused() == p.win { return p.win }
+            if w.special && w.where_is(p.win) == Option.Some(SPECIAL) { return p.win }
+            tile = p.win
+        }
+    }
+    tile
+}
+
+/// Where to park a window of size `size` so that one point of it stays on monitor `m`: macOS won't
+/// hide a single window, and moves one that is fully off screen back.
+pub fn World.parking(w: World, m: u64, size: hyprblood.geom.Rect) -> hyprblood.geom.Rect {
+    let f = w.monitors[m].full
+    let right = hyprblood.geom.Rect { x: f.right() - 1.0, y: f.bottom() - 1.0, ..size }
+    let left = hyprblood.geom.Rect { x: f.x - size.w + 1.0, y: f.bottom() - 1.0, ..size }
+    for i in 0..w.monitors.len() {
+        if i != m && w.monitors[i].full.meets(right) {
+            for j in 0..w.monitors.len() { if j != m && w.monitors[j].full.meets(left) { return right } }
+            return left
+        }
+    }
+    right
+}
+
+/// Lays out every workspace, and says where each window goes.
+pub fn World.places(mut w: World) -> Vec<Place> {
+    let out: Vec<Place> = []
+    if w.monitors.len() == 0 { return out }
+    for i in 0..w.spaces.len() {
+        let n = w.spaces[i].n
+        let on = w.shown_on(n)
+        let home = if n == SPECIAL { w.at } else { w.monitor_index(w.spaces[i].monitor) }
+        let m = on ?? home
+        let whole = w.monitors[m].area
+        let area = if n == SPECIAL {
+            hyprblood.geom.Rect { x: whole.x + whole.w * 0.1, y: whole.y + whole.h * 0.1, w: whole.w * 0.8, h: whole.h * 0.8 }
+        } else {
+            whole.inset(w.gap_out)
+        }
+        for r in w.spaces[i].recent.clone() { w.spaces[i].tree.bring(r) }
+        w.spaces[i].tree.layout(area, w.gap_in * 2.0, w.mins)
+        let all = w.spaces[i].tree.placed()
+        for f in w.spaces[i].floats { all.push(f) }
+        let top = w.spaces[i].focus()
+        for p in all {
+            let rect = if p.win != top { p.rect } else {
+                match w.spaces[i].full { .No => p.rect, .Max => area, .Whole => whole }
+            }
+            if on.is_some() && !w.spaces[i].tree.is_under(p.win) {
+                out.push(Place { win: p.win, rect, shown: true })
+            } else {
+                out.push(Place { win: p.win, rect: w.parking(m, rect), shown: false })
+            }
+        }
+    }
+    out
+}
+
+/// The workspaces for the menu bar, such as `1 [2+1] 5`, where a pile on 2 hides one window.
+/// Needs an earlier `places`.
+pub fn World.status(w: World) -> str {
+    let all: Vec<u64> = []
+    for s in w.spaces { if s.n != SPECIAL { all.push(s.n) } }
+    all.sort()
+    let out = ""
+    let here = if w.monitors.len() == 0 { 0 } else { w.monitors[w.at].shows }
+    for n in all {
+        if !out.is_empty() { out.push(" ") }
+        let under: u64 = 0
+        if w.find(n) is .Some(i) { for win in w.spaces[i].recent { if w.spaces[i].tree.is_under(win) { under += 1 } } }
+        let name = if under > 0 { "$n+$under" } else { "$n" }
+        if n == here { out.push("[$name]") } else { out.push(name) }
+    }
+    if w.special { out.push(" S") }
+    out
+}
