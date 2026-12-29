@@ -1,74 +1,79 @@
 # hyprblood
 
-Un tiling window manager pour macOS façon Hyprland, écrit en [Blood](https://github.com/anomalyco/blood). SIP reste activé.
+> [!WARNING]
+> **This project is vibecoded.** Nearly all of it was written by an AI agent (Claude Code), so don't assume a human has checked every line. It needs the Accessibility permission, which lets it move your windows and see your keyboard: read the code first if that worries you, expect bugs, and use it at your own risk.
+
+A tiling window manager for macOS, after Hyprland, written in [Blood](https://github.com/anomalyco/blood). SIP stays on.
+
+**The interface is in French only for now.**
 
 ```sh
-./install.sh           # compile, installe dans ~/Applications et lance
-./install.sh --login   # pareil, et relance à chaque ouverture de session
+./install.sh           # build, install in ~/Applications and start
+./install.sh --login   # the same, and start again at every login
 ./install.sh --uninstall
 ```
 
-Au premier lancement, une fenêtre t'aide à donner l'autorisation Accessibilité. hyprblood démarre dès que c'est fait, range tes fenêtres ouvertes, puis montre un tutoriel de cinq gestes qui avance quand tu les fais. Pour le revoir : menu de hyprblood > Revoir le tutoriel, ou `hyprblood dispatch tutorial`.
+On first launch, a window helps you give the Accessibility permission. hyprblood starts as soon as that is done, tiles your open windows, then shows a tutorial of five moves that goes on as you make them. To see it again: hyprblood's menu > Revoir le tutoriel, or `hyprblood dispatch tutorial`.
 
-## Raccourcis
+## Shortcuts
 
-**Hypr = Caps Lock**, maintenu. Deux appuis rapides donnent le vrai Caps Lock.
+**Hypr = Caps Lock**, held. Two quick taps give the real Caps Lock.
 
-| Touches | Effet |
+| Keys | What they do |
 |---|---|
-| Hypr + flèches | Changer de fenêtre, ou d'écran |
-| Hypr + Shift + flèches | Échanger la fenêtre, ou l'envoyer sur l'autre écran |
-| Hypr + Ctrl + flèches | Redimensionner : le bord entre deux fenêtres va dans le sens de la flèche |
-| Hypr + 1…9, 0 | Aller au workspace 1 à 10 (sans Shift, même en AZERTY) |
-| Hypr + Shift + 1…9, 0 | Y envoyer la fenêtre |
-| Hypr + Option + ← → | Workspace existant précédent, suivant |
-| Hypr + P | Revenir au workspace d'avant |
-| Hypr + Tab | Fenêtre suivante |
-| Hypr + Z, Hypr + Shift + Z | Annuler le dernier déplacement, redimensionnement ou envoi ; le refaire |
-| Hypr + F / M | Plein écran / maximiser |
-| Hypr + T / J | Flottant / tourner le split |
-| Hypr + S, Hypr + Shift + S | Afficher le scratchpad, y ranger la fenêtre |
+| Hypr + arrows | Go to another window, or display |
+| Hypr + Shift + arrows | Swap the window, or send it to the other display |
+| Hypr + Ctrl + arrows | Resize: the edge between two windows goes the way of the arrow |
+| Hypr + 1…9, 0 | Go to workspace 1 to 10 (no Shift, even on AZERTY) |
+| Hypr + Shift + 1…9, 0 | Send the window there |
+| Hypr + Option + ← → | Previous, next existing workspace |
+| Hypr + P | Back to the workspace before |
+| Hypr + Tab | Next window |
+| Hypr + Z, Hypr + Shift + Z | Undo the last move, resize or send; redo it |
+| Hypr + F / M | Full screen / maximise |
+| Hypr + T / J | Float / turn the split |
+| Hypr + S, Hypr + Shift + S | Show the scratchpad, put the window in it |
 | Hypr + Return / E | Terminal / Finder |
-| Hypr + Q | Fermer la fenêtre |
-| Hypr + K | Tous les raccourcis |
-| Hypr + Shift + R / Q | Recharger les réglages / quitter |
+| Hypr + Q | Close the window |
+| Hypr + K | Every shortcut |
+| Hypr + Shift + R / Q | Reload the settings / quit |
 
-À la souris : lâcher une fenêtre sur une autre les échange, et tirer un bord redimensionne le split.
+With the mouse: dropping a window on another swaps them, and pulling an edge resizes the split.
 
-## Réglages
+## Settings
 
-Dans `~/.config/hyprblood/hyprblood.conf`, avec la syntaxe de Hyprland (`bind`, `binde`, `windowrule`, `exec-once`, `$variables`). `hyprblood check` signale les erreurs, et une ligne fausse n'empêche pas les autres de marcher.
+In `~/.config/hyprblood/hyprblood.conf`, with Hyprland's syntax (`bind`, `binde`, `windowrule`, `exec-once`, `$variables`). `hyprblood check` reports mistakes, and a wrong line doesn't stop the others from working.
 
-Depuis un script : `~/Applications/Hyprblood.app/Contents/MacOS/hyprblood dispatch workspace 2`. `exec` y est refusé, car n'importe quelle app peut envoyer ces commandes.
+From a script: `~/Applications/Hyprblood.app/Contents/MacOS/hyprblood dispatch workspace 2`. `exec` is refused there, because any app can send these commands.
 
-## À savoir
+## Good to know
 
-- **Caps Lock** doit rester sur « Verr. Maj. » dans Réglages > Clavier > Touches de modification. hyprblood le mappe sur F18 tant qu'il tourne, puis le rend. N'active pas en même temps la Hyper Key de Raycast sur Caps Lock.
-- **Dans un champ de mot de passe**, macOS cache le clavier aux apps : les raccourcis s'arrêtent le temps de la saisie.
-- **Les workspaces sont ceux de hyprblood**, pas les Spaces de macOS. Garde un seul Space par écran. Les fenêtres cachées sont garées dans un coin, où un point reste visible.
-- **Après un crash**, un processus gardien ramène les fenêtres et Caps Lock. À la main : `hyprblood rescue`.
-- **Après une recompilation**, macOS redemande la permission (le bouton Autoriser retire d'abord l'ancienne entrée, devenue sans effet), sauf avec un certificat : `HYPRBLOOD_SIGN="…" ./install.sh`.
-- **Pas d'animations** : macOS ne permet pas d'en faire de fluides sur les fenêtres des autres apps sans désactiver SIP.
-- **Les tailles minimales s'apprennent.** Quand une app refuse sa tuile, ses voisines lui font de la place après un instant. Elles sont retenues d'une fois sur l'autre. Quand des fenêtres ne tiennent pas ensemble, elles s'empilent : une seule s'affiche, en grand, et Hypr + flèche passe à la suivante. Le menu l'indique : `2+1` veut dire qu'une fenêtre est cachée sur le workspace 2.
-- **La disposition est mémorisée** dans `~/Library/Application Support/hyprblood/layout` : noms d'apps, tailles et empreinte des titres, jamais les titres. Après un redémarrage du Mac, les fenêtres qui s'ouvrent dans les 2 premières minutes reprennent leur place. Pour repartir de zéro, quitte hyprblood et supprime ce fichier.
-- Le journal est dans `~/Library/Logs/hyprblood.log`.
+- **Caps Lock** has to stay on "Caps Lock" in System Settings > Keyboard > Modifier Keys. hyprblood maps it to F18 while it runs, then gives it back. Don't turn on Raycast's Hyper Key on Caps Lock at the same time.
+- **In a password field**, macOS hides the keyboard from apps: shortcuts stop while you type.
+- **Workspaces are hyprblood's own**, not the Spaces of macOS. Keep a single Space per display. Hidden windows are parked in a corner, where a dot stays visible.
+- **After a crash**, a guard process brings windows and Caps Lock back. By hand: `hyprblood rescue`.
+- **After a rebuild**, macOS asks for the permission again (the Autoriser button first removes the old entry, which no longer works), unless you have a certificate: `HYPRBLOOD_SIGN="…" ./install.sh`.
+- **No animations**: macOS has no way to make smooth ones on other apps' windows without turning SIP off.
+- **Minimum sizes are learnt.** When an app refuses its tile, its neighbours make room after a moment. Sizes are remembered from one run to the next. When windows don't fit together, they stack: only one shows, large, and Hypr + arrow goes to the next. The menu tells: `2+1` means that a window is hidden on workspace 2.
+- **The layout is remembered** in `~/Library/Application Support/hyprblood/layout`: names of apps, sizes and hashes of titles, never the titles. After the Mac restarts, windows that open in the first 2 minutes take their place back. To start afresh, quit hyprblood and delete that file.
+- The log is in `~/Library/Logs/hyprblood.log`.
 
 ## Code
 
-| Fichier | Rôle |
+| File | Role |
 |---|---|
-| `tree.blood` | Layout dwindle |
-| `world.blood` | Écrans, workspaces, focus |
-| `history.blood` | Annuler et refaire |
-| `memory.blood` | Disposition enregistrée entre deux lancements |
-| `tour.blood` | Étapes du tutoriel |
-| `config.blood` | Lecture des réglages |
-| `app.blood` | Relie ces règles aux événements de macOS |
-| `mac/shim.m` | Accessibilité, clavier, bordure (Objective-C) |
-| `sim/` | Faux macOS scripté, pour tester le programme entier sans toucher à tes fenêtres |
+| `tree.blood` | Dwindle layout |
+| `world.blood` | Displays, workspaces, focus |
+| `history.blood` | Undo and redo |
+| `memory.blood` | Layout saved between two runs |
+| `tour.blood` | Steps of the tutorial |
+| `config.blood` | Reading the settings |
+| `app.blood` | Ties these rules to the events of macOS |
+| `mac/shim.m` | Accessibility, keyboard, border (Objective-C) |
+| `sim/` | A scripted pretend macOS, to test the whole program without touching your windows |
 
 ```sh
 blood test && sim/run.sh
 ```
 
-Blood est en pré-alpha : `package.blood` fixe la version 0.0.25.
+Blood is in pre-alpha: `package.blood` pins version 0.0.25.
